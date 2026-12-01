@@ -1,68 +1,73 @@
 {
-  "ui_skin": "LiquidGlass",
-  "font_family": "ZedCascadia",
-  "font_size": 16,
+  "ui_skin": "ZedSharp",
+  "window_controls": "MacTrafficLights",
+  "cursor_shape": "Line",
+  "highlight_active_line": true,
+  "highlight_matching_brackets": true,
+  "column_ruler": "Col100",
+  "font_family": "JetBrainsFira",
+  "font_size": 14,
   "background_rgb": [
-    255,
-    255,
-    255
+    11,
+    15,
+    12
   ],
   "gutter_bg_rgb": [
-    241,
-    245,
-    249
+    8,
+    12,
+    8
   ],
   "gutter_fg_rgb": [
-    71,
-    85,
-    105
+    92,
+    114,
+    84
   ],
   "token_rules": [
     {
       "rgb": [
-        30,
-        41,
-        59
+        231,
+        242,
+        226
       ],
       "weight": "Regular"
     },
     {
       "rgb": [
-        124,
-        58,
-        237
+        118,
+        185,
+        0
       ],
       "weight": "Bold"
     },
     {
       "rgb": [
-        3,
-        105,
-        161
+        118,
+        214,
+        255
       ],
       "weight": "Bold"
     },
     {
       "rgb": [
-        21,
+        166,
+        226,
+        46
+      ],
+      "weight": "Regular"
+    },
+    {
+      "rgb": [
+        255,
+        209,
+        102
+      ],
+      "weight": "Regular"
+    },
+    {
+      "rgb": [
+        111,
         128,
-        61
-      ],
-      "weight": "Regular"
-    },
-    {
-      "rgb": [
-        194,
-        65,
-        12
-      ],
-      "weight": "Regular"
-    },
-    {
-      "rgb": [
-        100,
-        116,
-        139
+        106
       ],
       "weight": "Italic"
     }

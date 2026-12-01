@@ -2,7 +2,7 @@ use crate::{
     model::style_config::EditorStyleConfig,
     ui::{
         theme::{
-            configure_frameless_os_window, draw_frameless_window_border, style_button,
+            configure_frameless_os_window, draw_frameless_window_border, fltk_rgb, style_button,
             style_slider_accent,
         },
         titlebar::{CustomTitleBar, TITLEBAR_HEIGHT},
@@ -26,18 +26,18 @@ use std::{cell::RefCell, rc::Rc};
 
 /// Курируемые быстрые образцы цветов для синтаксиса и фона.
 const QUICK_SWATCHES: [(u8, u8, u8); 12] = [
-    (192, 132, 252), // Лаванда / Фиолетовый
-    (255, 121, 198), // Розовый Dracula
-    (103, 232, 249), // Ледяной циан Liquid Glass
-    (56, 189, 248),  // Небесно-голубой
-    (110, 231, 183), // Изумрудно-мятный
-    (166, 227, 161), // Пастельно-зелёный
-    (251, 191, 36),  // Янтарно-золотой
-    (250, 140, 100), // Кораллово-оранжевый
-    (244, 63, 94),   // Рубиново-красный
-    (148, 163, 184), // Сланцево-серый (комментарии)
-    (245, 250, 255), // Светлый ледяной фон
-    (16, 24, 41),    // Полуночный тёмный фон
+    (57, 197, 187),  // Hatsune Miku Teal (#39C5BB)
+    (102, 243, 211), // Miku Singing Teal (#66F3D3)
+    (255, 112, 184), // Midnight Airess Pink (#FF70B8)
+    (226, 166, 182), // Dark Autumn Rose (#E2A6B6)
+    (118, 185, 0),   // NVIDIA Green (#76B900)
+    (166, 226, 46),  // Electric Lime (#A6E22E)
+    (255, 199, 153), // Vesper Copper (#FFC799)
+    (216, 166, 87),  // Gruvbox Gold (#D8A657)
+    (125, 207, 255), // Crystal Sky (#7DCFFF)
+    (148, 148, 158), // Neutral Zinc (комментарии)
+    (255, 255, 255), // Чисто белый фон (#FFFFFF)
+    (0, 0, 0),       // Чисто чёрный фон (#000000)
 ];
 
 /// Открывает собственное безрамочное окно выбора цвета с 3 точками macOS/Linux,
@@ -105,12 +105,12 @@ pub fn pick_color_dialog(
 
     let mut old_box = Frame::default().with_label("Текущий");
     old_box.set_frame(FrameType::BorderBox);
-    old_box.set_color(Color::from_rgb(initial.0, initial.1, initial.2));
+    old_box.set_color(fltk_rgb(initial.0, initial.1, initial.2));
     old_box.set_label_color(contrast_text_color(initial));
 
     let mut new_box = Frame::default().with_label("Новый");
     new_box.set_frame(FrameType::BorderBox);
-    new_box.set_color(Color::from_rgb(initial.0, initial.1, initial.2));
+    new_box.set_color(fltk_rgb(initial.0, initial.1, initial.2));
     new_box.set_label_color(contrast_text_color(initial));
 
     preview_row.end();
@@ -178,8 +178,8 @@ pub fn pick_color_dialog(
     for &(sr, sg, sb) in &QUICK_SWATCHES {
         let mut sw = Button::default();
         sw.set_frame(FrameType::BorderBox);
-        sw.set_color(Color::from_rgb(sr, sg, sb));
-        sw.set_selection_color(Color::from_rgb(sr, sg, sb));
+        sw.set_color(fltk_rgb(sr, sg, sb));
+        sw.set_selection_color(fltk_rgb(sr, sg, sb));
         swatch_btns.push((sw, (sr, sg, sb)));
     }
     swatch_row.end();
@@ -245,7 +245,7 @@ pub fn pick_color_dialog(
         Rc::new(move |rgb: (u8, u8, u8), update_hex: bool| {
             state.borrow_mut().0 = rgb;
             let mut nb = new_box.clone();
-            nb.set_color(Color::from_rgb(rgb.0, rgb.1, rgb.2));
+            nb.set_color(fltk_rgb(rgb.0, rgb.1, rgb.2));
             nb.set_label_color(contrast_text_color(rgb));
             nb.redraw();
 
@@ -476,8 +476,7 @@ pub fn confirm_unsaved_dialog(doc_name: &str, cfg: &EditorStyleConfig) -> Option
         app::wait();
     }
 
-    let picked = *result.borrow();
-    picked
+    *result.borrow()
 }
 
 fn make_channel_row(

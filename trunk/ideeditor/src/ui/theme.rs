@@ -39,12 +39,16 @@ struct CapsuleCacheKey {
     phys_h: i32,
     fg_rgb: (u8, u8, u8),
     bg_rgb: (u8, u8, u8),
+    border_rgb: (u8, u8, u8),
+    neon_rgb: (u8, u8, u8),
     state: ControlState,
 }
 
 thread_local! {
     static CURRENT_UI_SKIN: Cell<UiSkin> = const { Cell::new(UiSkin::LiquidGlass) };
     static CURRENT_PANEL_BG: Cell<(u8, u8, u8)> = const { Cell::new((235, 242, 250)) };
+    static CURRENT_BORDER_RGB: Cell<(u8, u8, u8)> = const { Cell::new((188, 206, 230)) };
+    static CURRENT_NEON_RGB: Cell<(u8, u8, u8)> = const { Cell::new((37, 99, 235)) };
     static LAST_BOUND_CODE_FAMILY: Cell<Option<FontFamily>> = const { Cell::new(None) };
     static GLASS_CACHE: std::cell::RefCell<HashMap<CapsuleCacheKey, RgbImage>> =
         std::cell::RefCell::new(HashMap::new());
@@ -229,7 +233,7 @@ fn build_liquid_glass_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage> 
                         gr = mix_u8(gr, 215, rim_strength);
                         gg = mix_u8(gg, 238, rim_strength);
                         gb = mix_u8(gb, 255, rim_strength);
-                    } else if dist > -1.0 * dpi {
+                    } else if dist > -dpi {
                         let edge_mul = match key.state {
                             ControlState::Normal => 0.42,
                             ControlState::Hovered => 0.56,
@@ -397,6 +401,365 @@ fn build_basic_flat_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage> {
     RgbImage::new(&pixels, w, h, ColorDepth::Rgb8).ok()
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn msaa16_coverage(
+    xf: f32,
+    yf: f32,
+    cx: f32,
+    cy: f32,
+    half_w: f32,
+    half_h: f32,
+    radius: f32,
+    dist: f32,
+) -> f32 {
+    if dist < -1.0 {
+        1.0
+    } else if dist > 1.0 {
+        0.0
+    } else {
+        let mut inside = 0;
+        for sy in 0..4 {
+            let oy = yf - 0.375 + (sy as f32) * 0.25;
+            for sx in 0..4 {
+                let ox = xf - 0.375 + (sx as f32) * 0.25;
+                if sdf_rounded_rect(ox, oy, cx, cy, half_w, half_h, radius) <= 0.0 {
+                    inside += 1;
+                }
+            }
+        }
+        inside as f32 / 16.0
+    }
+}
+
+/// Генерирует скин «Tactile Matte» — тактильные матовые клавиши с мягким объёмом кейкапа (7px).
+fn build_tactile_matte_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage> {
+    let (w, h) = (key.phys_w, key.phys_h);
+    if w <= 2 || h <= 2 {
+        return None;
+    }
+
+    let (br, bg, bb) = key.bg_rgb;
+    let (cr, cg, cb) = key.fg_rgb;
+    let is_dark = (br as u32 * 299 + bg as u32 * 587 + bb as u32 * 114) / 1000 < 135;
+
+    let wf = w as f32;
+    let hf = h as f32;
+    let pad_x = 1.1 * dpi;
+    let pad_y = 1.2 * dpi;
+    let cx = (wf - 1.0) * 0.5;
+    let cy_shift = match key.state {
+        ControlState::Normal => -0.35 * dpi,
+        ControlState::Hovered => 0.15 * dpi,
+        ControlState::Pressed => 0.85 * dpi,
+    };
+    let cy = (hf - 1.0) * 0.5 + cy_shift;
+    let half_w = (wf * 0.5 - pad_x).max(1.0);
+    let half_h = (hf * 0.5 - pad_y).max(1.0);
+    let radius = (7.0 * dpi).min(half_h * 0.88).max(2.0 * dpi);
+    let border_w = (1.15 * dpi).max(1.0);
+    let lip_h = match key.state {
+        ControlState::Normal => 2.1 * dpi,
+        ControlState::Hovered => 1.1 * dpi,
+        ControlState::Pressed => 0.0,
+    };
+
+    let (face_r, face_g, face_b) = match key.state {
+        ControlState::Normal => (cr, cg, cb),
+        ControlState::Hovered => {
+            if is_dark {
+                (
+                    mix_u8(cr, key.neon_rgb.0, 0.14).saturating_add(8),
+                    mix_u8(cg, key.neon_rgb.1, 0.14).saturating_add(8),
+                    mix_u8(cb, key.neon_rgb.2, 0.14).saturating_add(8),
+                )
+            } else {
+                (
+                    mix_u8(cr, key.neon_rgb.0, 0.10).saturating_sub(6),
+                    mix_u8(cg, key.neon_rgb.1, 0.10).saturating_sub(6),
+                    mix_u8(cb, key.neon_rgb.2, 0.10).saturating_sub(6),
+                )
+            }
+        }
+        ControlState::Pressed => {
+            if is_dark {
+                (
+                    cr.saturating_sub(10),
+                    cg.saturating_sub(10),
+                    cb.saturating_sub(10),
+                )
+            } else {
+                (
+                    cr.saturating_sub(18),
+                    cg.saturating_sub(16),
+                    cb.saturating_sub(14),
+                )
+            }
+        }
+    };
+
+    let lip_col = if is_dark {
+        (
+            key.border_rgb.0.saturating_sub(28),
+            key.border_rgb.1.saturating_sub(28),
+            key.border_rgb.2.saturating_sub(28),
+        )
+    } else {
+        (
+            key.border_rgb.0.saturating_sub(26),
+            key.border_rgb.1.saturating_sub(24),
+            key.border_rgb.2.saturating_sub(20),
+        )
+    };
+
+    let mut pixels = Vec::with_capacity((w * h * 3) as usize);
+
+    for py in 0..h {
+        let yf = py as f32;
+        let v = ((yf - (cy - half_h)) / (2.0 * half_h).max(1.0)).clamp(0.0, 1.0);
+        for px in 0..w {
+            let xf = px as f32;
+            let mut out = (br, bg, bb);
+
+            // Нижняя тактильная кромка кейкапа
+            if lip_h > 0.0 {
+                let lip_dist = sdf_rounded_rect(xf, yf - lip_h, cx, cy, half_w, half_h, radius);
+                let lip_cov =
+                    msaa16_coverage(xf, yf - lip_h, cx, cy, half_w, half_h, radius, lip_dist);
+                if lip_cov > 0.0 {
+                    out = (
+                        mix_u8(out.0, lip_col.0, lip_cov),
+                        mix_u8(out.1, lip_col.1, lip_cov),
+                        mix_u8(out.2, lip_col.2, lip_cov),
+                    );
+                }
+            }
+
+            let dist = sdf_rounded_rect(xf, yf, cx, cy, half_w, half_h, radius);
+            let cov = msaa16_coverage(xf, yf, cx, cy, half_w, half_h, radius, dist);
+            if cov > 0.0 {
+                let (mut ir, mut ig, mut ib) = if key.state == ControlState::Pressed {
+                    let inset = (1.0 - v * 2.2).clamp(0.0, 1.0) * 0.18;
+                    (
+                        mix_u8(face_r, 0, inset),
+                        mix_u8(face_g, 0, inset),
+                        mix_u8(face_b, 0, inset),
+                    )
+                } else {
+                    let top_warmth = (1.0 - v).powf(1.2) * if is_dark { 0.09 } else { 0.35 };
+                    let bot_shade = v.powf(1.4) * if is_dark { 0.12 } else { 0.06 };
+                    let r1 = mix_u8(face_r, 255, top_warmth);
+                    let g1 = mix_u8(face_g, 252, top_warmth);
+                    let b1 = mix_u8(face_b, 246, top_warmth);
+                    (
+                        mix_u8(r1, 0, bot_shade),
+                        mix_u8(g1, 0, bot_shade),
+                        mix_u8(b1, 0, bot_shade),
+                    )
+                };
+
+                if dist > -border_w {
+                    let bt = ((dist + border_w) / border_w).clamp(0.0, 1.0) * 0.85;
+                    ir = mix_u8(ir, key.border_rgb.0, bt);
+                    ig = mix_u8(ig, key.border_rgb.1, bt);
+                    ib = mix_u8(ib, key.border_rgb.2, bt);
+                }
+
+                out = (
+                    mix_u8(out.0, ir, cov),
+                    mix_u8(out.1, ig, cov),
+                    mix_u8(out.2, ib, cov),
+                );
+            }
+
+            pixels.push(out.0);
+            pixels.push(out.1);
+            pixels.push(out.2);
+        }
+    }
+
+    RgbImage::new(&pixels, w, h, ColorDepth::Rgb8).ok()
+}
+
+/// Генерирует скин «Zed / TUI Sharp» — острые углы 2px, чистая плоская заливка и акцентная полоска.
+fn build_zed_sharp_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage> {
+    let (w, h) = (key.phys_w, key.phys_h);
+    if w <= 2 || h <= 2 {
+        return None;
+    }
+
+    let (br, bg, bb) = key.bg_rgb;
+    let (cr, cg, cb) = key.fg_rgb;
+    let wf = w as f32;
+    let hf = h as f32;
+    let pad = 0.8 * dpi;
+    let cx = (wf - 1.0) * 0.5;
+    let cy = (hf - 1.0) * 0.5;
+    let half_w = (wf * 0.5 - pad).max(1.0);
+    let half_h = (hf * 0.5 - pad).max(1.0);
+    let radius = (2.0 * dpi).min(half_h * 0.5).max(1.0);
+    let border_w = (1.05 * dpi).max(1.0);
+
+    let surf = match key.state {
+        ControlState::Normal => (cr, cg, cb),
+        ControlState::Hovered => (
+            mix_u8(cr, key.neon_rgb.0, 0.16),
+            mix_u8(cg, key.neon_rgb.1, 0.16),
+            mix_u8(cb, key.neon_rgb.2, 0.16),
+        ),
+        ControlState::Pressed => (
+            mix_u8(cr, key.neon_rgb.0, 0.28),
+            mix_u8(cg, key.neon_rgb.1, 0.28),
+            mix_u8(cb, key.neon_rgb.2, 0.28),
+        ),
+    };
+
+    let bord = match key.state {
+        ControlState::Normal => key.border_rgb,
+        ControlState::Hovered => (
+            mix_u8(key.border_rgb.0, key.neon_rgb.0, 0.60),
+            mix_u8(key.border_rgb.1, key.neon_rgb.1, 0.60),
+            mix_u8(key.border_rgb.2, key.neon_rgb.2, 0.60),
+        ),
+        ControlState::Pressed => key.neon_rgb,
+    };
+
+    let accent_strip_y = (cy + half_h) - (1.8 * dpi).max(1.5);
+    let mut pixels = Vec::with_capacity((w * h * 3) as usize);
+
+    for py in 0..h {
+        let yf = py as f32;
+        for px in 0..w {
+            let xf = px as f32;
+            let dist = sdf_rounded_rect(xf, yf, cx, cy, half_w, half_h, radius);
+            let cov = msaa16_coverage(xf, yf, cx, cy, half_w, half_h, radius, dist);
+
+            let mut out = (br, bg, bb);
+            if cov > 0.0 {
+                let mut inner = surf;
+                if key.state != ControlState::Normal && yf >= accent_strip_y {
+                    inner = key.neon_rgb;
+                } else if dist > -border_w {
+                    let bt = ((dist + border_w) / border_w).clamp(0.0, 1.0);
+                    inner = (
+                        mix_u8(inner.0, bord.0, bt),
+                        mix_u8(inner.1, bord.1, bt),
+                        mix_u8(inner.2, bord.2, bt),
+                    );
+                }
+                out = (
+                    mix_u8(out.0, inner.0, cov),
+                    mix_u8(out.1, inner.1, cov),
+                    mix_u8(out.2, inner.2, cov),
+                );
+            }
+
+            pixels.push(out.0);
+            pixels.push(out.1);
+            pixels.push(out.2);
+        }
+    }
+
+    RgbImage::new(&pixels, w, h, ColorDepth::Rgb8).ok()
+}
+
+/// Генерирует скин «Neon Outlined» — тёмная капсула с неоновым контуром и мягким внешним свечением (SDF glow).
+fn build_neon_outlined_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage> {
+    let (w, h) = (key.phys_w, key.phys_h);
+    if w <= 2 || h <= 2 {
+        return None;
+    }
+
+    let (br, bg, bb) = key.bg_rgb;
+    let (cr, cg, cb) = key.fg_rgb;
+    let neon = key.neon_rgb;
+
+    let wf = w as f32;
+    let hf = h as f32;
+    let pad_x = 2.2 * dpi;
+    let pad_y = 2.2 * dpi;
+    let cx = (wf - 1.0) * 0.5;
+    let cy = (hf - 1.0) * 0.5;
+    let half_w = (wf * 0.5 - pad_x).max(1.0);
+    let half_h = (hf * 0.5 - pad_y).max(1.0);
+    let radius = (6.5 * dpi).min(half_h * 0.88).max(2.0 * dpi);
+    let border_w = (1.30 * dpi).max(1.0);
+    let glow_spread = 2.6 * dpi;
+
+    let glow_peak = match key.state {
+        ControlState::Normal => 0.24,
+        ControlState::Hovered => 0.48,
+        ControlState::Pressed => 0.36,
+    };
+    let fill_tint = match key.state {
+        ControlState::Normal => 0.05,
+        ControlState::Hovered => 0.18,
+        ControlState::Pressed => 0.30,
+    };
+    let rim_mix = match key.state {
+        ControlState::Normal => 0.72,
+        ControlState::Hovered => 1.0,
+        ControlState::Pressed => 1.0,
+    };
+
+    let base_fill = (
+        mix_u8(mix_u8(br, cr, 0.42), neon.0, fill_tint),
+        mix_u8(mix_u8(bg, cg, 0.42), neon.1, fill_tint),
+        mix_u8(mix_u8(bb, cb, 0.42), neon.2, fill_tint),
+    );
+    let rim_col = (
+        mix_u8(key.border_rgb.0, neon.0, rim_mix),
+        mix_u8(key.border_rgb.1, neon.1, rim_mix),
+        mix_u8(key.border_rgb.2, neon.2, rim_mix),
+    );
+
+    let mut pixels = Vec::with_capacity((w * h * 3) as usize);
+
+    for py in 0..h {
+        let yf = py as f32;
+        for px in 0..w {
+            let xf = px as f32;
+            let dist = sdf_rounded_rect(xf, yf, cx, cy, half_w, half_h, radius);
+
+            let mut out = (br, bg, bb);
+
+            // Внешнее неоновое свечение вокруг капсулы (0 <= dist < glow_spread)
+            if dist >= -0.4 && dist < glow_spread {
+                let glow_t = ((glow_spread - dist.max(0.0)) / glow_spread).powi(2) * glow_peak;
+                out = (
+                    mix_u8(out.0, neon.0, glow_t),
+                    mix_u8(out.1, neon.1, glow_t),
+                    mix_u8(out.2, neon.2, glow_t),
+                );
+            }
+
+            let cov = msaa16_coverage(xf, yf, cx, cy, half_w, half_h, radius, dist);
+            if cov > 0.0 {
+                let mut inner = base_fill;
+                if dist > -border_w {
+                    let bt = ((dist + border_w) / border_w).clamp(0.0, 1.0);
+                    inner = (
+                        mix_u8(inner.0, rim_col.0, bt),
+                        mix_u8(inner.1, rim_col.1, bt),
+                        mix_u8(inner.2, rim_col.2, bt),
+                    );
+                }
+                out = (
+                    mix_u8(out.0, inner.0, cov),
+                    mix_u8(out.1, inner.1, cov),
+                    mix_u8(out.2, inner.2, cov),
+                );
+            }
+
+            pixels.push(out.0);
+            pixels.push(out.1);
+            pixels.push(out.2);
+        }
+    }
+
+    RgbImage::new(&pixels, w, h, ColorDepth::Rgb8).ok()
+}
+
 fn draw_custom_control_box(x: i32, y: i32, w: i32, h: i32, col: Color, state: ControlState) {
     if w <= 2 || h <= 2 {
         return;
@@ -406,6 +769,8 @@ fn draw_custom_control_box(x: i32, y: i32, w: i32, h: i32, col: Color, state: Co
     let phys_h = ((h as f32) * dpi).round().max(3.0) as i32;
     let skin = CURRENT_UI_SKIN.with(|s| s.get());
     let bg_rgb = CURRENT_PANEL_BG.with(|c| c.get());
+    let border_rgb = CURRENT_BORDER_RGB.with(|c| c.get());
+    let neon_rgb = CURRENT_NEON_RGB.with(|c| c.get());
 
     let key = CapsuleCacheKey {
         skin,
@@ -413,12 +778,14 @@ fn draw_custom_control_box(x: i32, y: i32, w: i32, h: i32, col: Color, state: Co
         phys_h,
         fg_rgb: col.to_rgb(),
         bg_rgb,
+        border_rgb,
+        neon_rgb,
         state,
     };
 
     let cached = GLASS_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
-        if map.len() > 256 {
+        if map.len() > 320 {
             map.clear();
         }
         map.entry(key)
@@ -426,11 +793,13 @@ fn draw_custom_control_box(x: i32, y: i32, w: i32, h: i32, col: Color, state: Co
                 let built = match skin {
                     UiSkin::LiquidGlass => build_liquid_glass_image(key, dpi),
                     UiSkin::BasicFlat => build_basic_flat_image(key, dpi),
+                    UiSkin::TactileMatte => build_tactile_matte_image(key, dpi),
+                    UiSkin::ZedSharp => build_zed_sharp_image(key, dpi),
+                    UiSkin::NeonOutlined => build_neon_outlined_image(key, dpi),
                 };
                 let mut img = built.unwrap_or_else(|| {
                     RgbImage::new(&[bg_rgb.0, bg_rgb.1, bg_rgb.2], 1, 1, ColorDepth::Rgb8).unwrap()
                 });
-                // Привязываем к логическому размеру (w, h), сохраняя физический буфер phys_w × phys_h (1:1 HiDPI)
                 img.scale(w, h, false, true);
                 img
             })
@@ -623,6 +992,7 @@ pub fn register_custom_frames() {
 }
 
 /// Рисует фон шапки окна и статусбара: стеклянный градиент в Liquid Glass или матовый в Базовом IDE.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_glass_bar_background(
     x: i32,
     y: i32,
@@ -636,45 +1006,64 @@ pub fn draw_glass_bar_background(
     if w <= 0 || h <= 0 {
         return;
     }
-    if skin == UiSkin::BasicFlat {
-        draw::set_draw_rgb_color(panel_rgb.0, panel_rgb.1, panel_rgb.2);
-        draw::draw_rectf(x, y, w, h);
-    } else {
-        for row in 0..h {
-            let t = row as f32 / (h - 1).max(1) as f32;
-            let (r, g, b) = if is_dark {
-                let lift = (1.0 - t) * 0.10;
-                (
-                    mix_u8(panel_rgb.0, 210, lift),
-                    mix_u8(panel_rgb.1, 228, lift),
-                    mix_u8(panel_rgb.2, 255, lift),
-                )
-            } else {
-                let lift = (1.0 - t) * 0.45;
-                (
-                    mix_u8(panel_rgb.0, 255, lift),
-                    mix_u8(panel_rgb.1, 255, lift),
-                    mix_u8(panel_rgb.2, 255, lift),
-                )
-            };
-            draw::set_draw_rgb_color(r, g, b);
-            draw::draw_xyline(x, y + row, x + w - 1);
+    let border_rgb = CURRENT_BORDER_RGB.with(|c| c.get());
+    let neon_rgb = CURRENT_NEON_RGB.with(|c| c.get());
+
+    match skin {
+        UiSkin::BasicFlat | UiSkin::ZedSharp => {
+            draw::set_draw_rgb_color(panel_rgb.0, panel_rgb.1, panel_rgb.2);
+            draw::draw_rectf(x, y, w, h);
+        }
+        UiSkin::TactileMatte => {
+            for row in 0..h {
+                let t = row as f32 / (h - 1).max(1) as f32;
+                let lift = (1.0 - t) * if is_dark { 0.05 } else { 0.22 };
+                let r = mix_u8(panel_rgb.0, 255, lift);
+                let g = mix_u8(panel_rgb.1, 252, lift);
+                let b = mix_u8(panel_rgb.2, 246, lift);
+                draw::set_draw_rgb_color(r, g, b);
+                draw::draw_xyline(x, y + row, x + w - 1);
+            }
+        }
+        UiSkin::NeonOutlined => {
+            for row in 0..h {
+                let t = row as f32 / (h - 1).max(1) as f32;
+                let edge = if bottom_border { t } else { 1.0 - t };
+                let glow = edge.powi(2) * 0.08;
+                let r = mix_u8(panel_rgb.0, neon_rgb.0, glow);
+                let g = mix_u8(panel_rgb.1, neon_rgb.1, glow);
+                let b = mix_u8(panel_rgb.2, neon_rgb.2, glow);
+                draw::set_draw_rgb_color(r, g, b);
+                draw::draw_xyline(x, y + row, x + w - 1);
+            }
+        }
+        UiSkin::LiquidGlass => {
+            let sheen_tint = (
+                mix_u8(245, neon_rgb.0, 0.16),
+                mix_u8(248, neon_rgb.1, 0.16),
+                mix_u8(255, neon_rgb.2, 0.16),
+            );
+            for row in 0..h {
+                let t = row as f32 / (h - 1).max(1) as f32;
+                let lift = (1.0 - t) * if is_dark { 0.09 } else { 0.42 };
+                let r = mix_u8(panel_rgb.0, sheen_tint.0, lift);
+                let g = mix_u8(panel_rgb.1, sheen_tint.1, lift);
+                let b = mix_u8(panel_rgb.2, sheen_tint.2, lift);
+                draw::set_draw_rgb_color(r, g, b);
+                draw::draw_xyline(x, y + row, x + w - 1);
+            }
         }
     }
 
     let sep_y = if bottom_border { y + h - 1 } else { y };
-    let (sr, sg, sb) = if is_dark {
+    let (sr, sg, sb) = if skin == UiSkin::NeonOutlined {
         (
-            panel_rgb.0.saturating_add(34),
-            panel_rgb.1.saturating_add(42),
-            panel_rgb.2.saturating_add(60),
+            mix_u8(border_rgb.0, neon_rgb.0, 0.65),
+            mix_u8(border_rgb.1, neon_rgb.1, 0.65),
+            mix_u8(border_rgb.2, neon_rgb.2, 0.65),
         )
     } else {
-        (
-            panel_rgb.0.saturating_sub(24),
-            panel_rgb.1.saturating_sub(18),
-            panel_rgb.2.saturating_sub(8),
-        )
+        border_rgb
     };
     draw::set_draw_rgb_color(sr, sg, sb);
     draw::draw_xyline(x, sep_y, x + w - 1);
@@ -683,18 +1072,14 @@ pub fn draw_glass_bar_background(
 /// Рисует аккуратную внешнюю рамку вокруг безрамочного окна.
 pub fn draw_frameless_window_border(w: i32, h: i32, cfg: &EditorStyleConfig) {
     let chrome = cfg.chrome_palette();
-    let (r, g, b) = if chrome.is_dark {
+    let (r, g, b) = if cfg.ui_skin == UiSkin::NeonOutlined {
         (
-            chrome.panel_bg.0.saturating_add(42),
-            chrome.panel_bg.1.saturating_add(52),
-            chrome.panel_bg.2.saturating_add(72),
+            mix_u8(chrome.border_rgb.0, chrome.neon_rgb.0, 0.65),
+            mix_u8(chrome.border_rgb.1, chrome.neon_rgb.1, 0.65),
+            mix_u8(chrome.border_rgb.2, chrome.neon_rgb.2, 0.65),
         )
     } else {
-        (
-            chrome.panel_bg.0.saturating_sub(42),
-            chrome.panel_bg.1.saturating_sub(32),
-            chrome.panel_bg.2.saturating_sub(18),
-        )
+        chrome.border_rgb
     };
     draw::set_draw_rgb_color(r, g, b);
     draw::draw_rect(0, 0, w, h);
@@ -792,7 +1177,10 @@ pub fn apply_global_fltk_theme(cfg: &EditorStyleConfig) {
     app::set_scheme(Scheme::Gtk);
     app::set_frame_border_radius_max(match cfg.ui_skin {
         UiSkin::LiquidGlass => 10,
+        UiSkin::TactileMatte => 7,
+        UiSkin::NeonOutlined => 6,
         UiSkin::BasicFlat => 5,
+        UiSkin::ZedSharp => 2,
     });
     app::set_frame_type2(FrameType::UpBox, LIQUID_GLASS_UP_BOX);
     app::set_frame_type2(FrameType::DownBox, LIQUID_GLASS_DOWN_BOX);
@@ -800,6 +1188,8 @@ pub fn apply_global_fltk_theme(cfg: &EditorStyleConfig) {
     let chrome = cfg.chrome_palette();
     CURRENT_UI_SKIN.with(|s| s.set(cfg.ui_skin));
     CURRENT_PANEL_BG.with(|c| c.set(chrome.panel_bg));
+    CURRENT_BORDER_RGB.with(|c| c.set(chrome.border_rgb));
+    CURRENT_NEON_RGB.with(|c| c.set(chrome.neon_rgb));
     GLASS_CACHE.with(|cache| cache.borrow_mut().clear());
 
     app::background(chrome.panel_bg.0, chrome.panel_bg.1, chrome.panel_bg.2);
@@ -814,6 +1204,49 @@ pub fn apply_global_fltk_theme(cfg: &EditorStyleConfig) {
         chrome.accent_rgb.1,
         chrome.accent_rgb.2,
     );
+}
+
+/// Безопасное преобразование RGB в `fltk::enums::Color`:
+/// в C++ FLTK `Color::from_rgb(0, 0, 0)` возвращает `0x00000000` (`FL_FOREGROUND_COLOR`),
+/// который при тёмной схеме заменяется на светлый цвет текста!
+#[inline]
+pub fn fltk_rgb(r: u8, g: u8, b: u8) -> Color {
+    if r == 0 && g == 0 && b == 0 {
+        Color::from_rgb(1, 1, 1)
+    } else {
+        Color::from_rgb(r, g, b)
+    }
+}
+
+/// Изолирует прокрутку колеса мыши (`Event::MouseWheel`) внутри заданного контейнера:
+/// в C++ FLTK `Fl_Group::handle(FL_MOUSEWHEEL)` при упоре скроллбара в край рассылает
+/// событие всем соседним панелям окна даже вне курсора мыши (`!Fl::event_inside`).
+pub fn contain_wheel_scroll<W: WidgetExt + WidgetBase>(widget: &mut W) {
+    widget.handle(|w, ev| {
+        if ev == Event::MouseWheel {
+            let mx = app::event_x();
+            let my = app::event_y();
+            mx >= w.x() && mx < w.x() + w.w() && my >= w.y() && my < w.y() + w.h()
+        } else {
+            false
+        }
+    });
+}
+
+/// Запрещает прокручиваемому списку (`HoldBrowser` и др.) реагировать на колесо мыши,
+/// когда указатель мыши находится за пределами этого виджета.
+pub fn guard_wheel_outside<W: WidgetExt + WidgetBase>(widget: &mut W) {
+    widget.super_handle_first(false);
+    widget.handle(|w, ev| {
+        if ev == Event::MouseWheel {
+            let mx = app::event_x();
+            let my = app::event_y();
+            let inside = mx >= w.x() && mx < w.x() + w.w() && my >= w.y() && my < w.y() + w.h();
+            !inside
+        } else {
+            false
+        }
+    });
 }
 
 /// Стилизует кнопку в соответствии с текущей темой и добавляет мягкий эффект наведения с гарантированным возвратом.
@@ -913,6 +1346,7 @@ pub fn style_choice(choice: &mut Choice, cfg: &EditorStyleConfig) {
 }
 
 /// Рендерит дорожку и круглый бегунок ползунка в физическом HiDPI-разрешении (16x MSAA) без артефактов.
+#[allow(clippy::too_many_arguments)]
 fn build_hidpi_slider_track(
     phys_w: i32,
     phys_h: i32,
@@ -1098,17 +1532,7 @@ pub fn style_slider_accent(
         chrome.surface_bg.1,
         chrome.surface_bg.2,
     );
-    let active_col = custom_accent.unwrap_or_else(|| {
-        if chrome.is_dark {
-            (
-                mix_u8(chrome.accent_rgb.0, 120, 0.35).max(80),
-                mix_u8(chrome.accent_rgb.1, 185, 0.35).max(130),
-                mix_u8(chrome.accent_rgb.2, 255, 0.40).max(190),
-            )
-        } else {
-            (59, 130, 246)
-        }
-    });
+    let active_col = custom_accent.unwrap_or(chrome.neon_rgb);
 
     slider.set_frame(FrameType::NoBox);
     slider.set_color(surf_col);

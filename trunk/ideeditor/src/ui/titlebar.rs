@@ -1,5 +1,5 @@
 use crate::{
-    model::style_config::{EditorStyleConfig, UiSkin},
+    model::style_config::{EditorStyleConfig, UiSkin, WindowControlsStyle},
     ui::theme::draw_glass_bar_background,
 };
 use fltk::{
@@ -14,14 +14,20 @@ use fltk::{
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 pub const TITLEBAR_HEIGHT: i32 = 38;
+pub type GripColor = Rc<RefCell<(u8, u8, u8)>>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct DotsCacheKey {
     phys_w: i32,
     phys_h: i32,
     panel_rgb: (u8, u8, u8),
+    border_rgb: (u8, u8, u8),
+    neon_rgb: (u8, u8, u8),
+    text_rgb: (u8, u8, u8),
+    muted_rgb: (u8, u8, u8),
     is_dark: bool,
     ui_skin: UiSkin,
+    controls_style: WindowControlsStyle,
     hovered_dot: Option<usize>,
     pressed_dot: Option<usize>,
 }
@@ -29,9 +35,13 @@ struct DotsCacheKey {
 #[derive(Clone)]
 struct HeaderThemeState {
     panel_rgb: (u8, u8, u8),
+    border_rgb: (u8, u8, u8),
+    neon_rgb: (u8, u8, u8),
     text_rgb: (u8, u8, u8),
+    muted_rgb: (u8, u8, u8),
     is_dark: bool,
     ui_skin: UiSkin,
+    controls_style: WindowControlsStyle,
     title: String,
     hovered_dot: Option<usize>,
     pressed_dot: Option<usize>,
@@ -73,9 +83,13 @@ impl CustomTitleBar {
         let chrome = cfg.chrome_palette();
         let state = Rc::new(RefCell::new(HeaderThemeState {
             panel_rgb: chrome.panel_bg,
+            border_rgb: chrome.border_rgb,
+            neon_rgb: chrome.neon_rgb,
             text_rgb: chrome.text_fg,
+            muted_rgb: chrome.muted_fg,
             is_dark: chrome.is_dark,
             ui_skin: cfg.ui_skin,
+            controls_style: cfg.window_controls,
             title: initial_title.to_string(),
             hovered_dot: None,
             pressed_dot: None,
@@ -145,8 +159,13 @@ impl CustomTitleBar {
                     phys_w,
                     phys_h,
                     panel_rgb: s.panel_rgb,
+                    border_rgb: s.border_rgb,
+                    neon_rgb: s.neon_rgb,
+                    text_rgb: s.text_rgb,
+                    muted_rgb: s.muted_rgb,
                     is_dark: s.is_dark,
                     ui_skin: s.ui_skin,
+                    controls_style: s.controls_style,
                     hovered_dot: s.hovered_dot,
                     pressed_dot: s.pressed_dot,
                 };
@@ -429,9 +448,13 @@ impl CustomTitleBar {
         {
             let mut st = self.state.borrow_mut();
             st.panel_rgb = chrome.panel_bg;
+            st.border_rgb = chrome.border_rgb;
+            st.neon_rgb = chrome.neon_rgb;
             st.text_rgb = chrome.text_fg;
+            st.muted_rgb = chrome.muted_fg;
             st.is_dark = chrome.is_dark;
             st.ui_skin = cfg.ui_skin;
+            st.controls_style = cfg.window_controls;
             st.dots_cache.clear();
         }
         self.dots_widget.redraw();
@@ -441,10 +464,7 @@ impl CustomTitleBar {
 }
 
 /// Создаёт компактный уголок изменения размера в правом нижнем углу безрамочного окна.
-pub fn create_resize_grip(
-    win: &Window,
-    cfg: &EditorStyleConfig,
-) -> (Widget, Rc<RefCell<(u8, u8, u8)>>) {
+pub fn create_resize_grip(win: &Window, cfg: &EditorStyleConfig) -> (Widget, GripColor) {
     let chrome = cfg.chrome_palette();
     let grip_color = Rc::new(RefCell::new(chrome.muted_fg));
 
@@ -531,48 +551,95 @@ fn build_hidpi_traffic_lights(
     let is_dark = key.is_dark;
     let centers = [16.0 * dpi, 37.0 * dpi, 58.0 * dpi];
     let base_cy = (phys_h as f32 - 1.0) * 0.5;
+    let cluster_active = key.hovered_dot.is_some() || key.pressed_dot.is_some();
 
-    let colors: [(u8, u8, u8); 3] = [
+    let mono_col = (
+        mix(panel_rgb.0, key.muted_rgb.0, 0.55),
+        mix(panel_rgb.1, key.muted_rgb.1, 0.55),
+        mix(panel_rgb.2, key.muted_rgb.2, 0.55),
+    );
+    let disabled_col = (
+        mix(panel_rgb.0, key.muted_rgb.0, 0.30),
+        mix(panel_rgb.1, key.muted_rgb.1, 0.30),
+        mix(panel_rgb.2, key.muted_rgb.2, 0.30),
+    );
+
+    let active_colors: [(u8, u8, u8); 3] = [
         (255, 95, 86),  // Красный — закрыть
         (255, 189, 46), // Жёлтый — свернуть
         if allow_maximize {
             (40, 200, 64) // Зелёный — развернуть
-        } else if is_dark {
-            (72, 82, 102)
         } else {
-            (188, 198, 212)
+            disabled_col
         },
     ];
+    let colors: [(u8, u8, u8); 3] = match key.controls_style {
+        WindowControlsStyle::MacTrafficLights => active_colors,
+        WindowControlsStyle::MonochromeDots => {
+            if cluster_active {
+                active_colors
+            } else {
+                [
+                    mono_col,
+                    mono_col,
+                    if allow_maximize {
+                        mono_col
+                    } else {
+                        disabled_col
+                    },
+                ]
+            }
+        }
+        WindowControlsStyle::MinimalGlyphs => active_colors,
+    };
+
+    let sheen_tint = (
+        mix(245, key.neon_rgb.0, 0.16),
+        mix(248, key.neon_rgb.1, 0.16),
+        mix(255, key.neon_rgb.2, 0.16),
+    );
 
     let mut rgb = Vec::with_capacity((phys_w * phys_h * 3) as usize);
     for py in 0..phys_h {
         let t = py as f32 / (phys_h - 1).max(1) as f32;
-        let lift = if key.ui_skin == UiSkin::BasicFlat {
-            0.0
-        } else if is_dark {
-            (1.0 - t) * 0.10
-        } else {
-            (1.0 - t) * 0.45
+        let (bg_r, bg_g, bg_b) = match key.ui_skin {
+            UiSkin::BasicFlat | UiSkin::ZedSharp => panel_rgb,
+            UiSkin::TactileMatte => {
+                let lift = (1.0 - t) * if is_dark { 0.05 } else { 0.22 };
+                (
+                    mix(panel_rgb.0, 255, lift),
+                    mix(panel_rgb.1, 252, lift),
+                    mix(panel_rgb.2, 246, lift),
+                )
+            }
+            UiSkin::NeonOutlined => {
+                let glow = t.powi(2) * 0.08;
+                (
+                    mix(panel_rgb.0, key.neon_rgb.0, glow),
+                    mix(panel_rgb.1, key.neon_rgb.1, glow),
+                    mix(panel_rgb.2, key.neon_rgb.2, glow),
+                )
+            }
+            UiSkin::LiquidGlass => {
+                let lift = (1.0 - t) * if is_dark { 0.09 } else { 0.42 };
+                (
+                    mix(panel_rgb.0, sheen_tint.0, lift),
+                    mix(panel_rgb.1, sheen_tint.1, lift),
+                    mix(panel_rgb.2, sheen_tint.2, lift),
+                )
+            }
         };
-        let bg_r = mix(panel_rgb.0, if is_dark { 210 } else { 255 }, lift);
-        let bg_g = mix(panel_rgb.1, if is_dark { 228 } else { 255 }, lift);
-        let bg_b = mix(panel_rgb.2, if is_dark { 255 } else { 255 }, lift);
 
-        // Нижняя разделительная линия шапки (1 логический пиксель снизу)
         let is_sep_line = py >= phys_h - (dpi.round() as i32).max(1);
         let (base_r, base_g, base_b) = if is_sep_line {
-            if is_dark {
+            if key.ui_skin == UiSkin::NeonOutlined {
                 (
-                    panel_rgb.0.saturating_add(34),
-                    panel_rgb.1.saturating_add(42),
-                    panel_rgb.2.saturating_add(60),
+                    mix(key.border_rgb.0, key.neon_rgb.0, 0.65),
+                    mix(key.border_rgb.1, key.neon_rgb.1, 0.65),
+                    mix(key.border_rgb.2, key.neon_rgb.2, 0.65),
                 )
             } else {
-                (
-                    panel_rgb.0.saturating_sub(24),
-                    panel_rgb.1.saturating_sub(18),
-                    panel_rgb.2.saturating_sub(8),
-                )
+                key.border_rgb
             }
         } else {
             (bg_r, bg_g, bg_b)
@@ -583,96 +650,175 @@ fn build_hidpi_traffic_lights(
             let xf = px as f32;
             let yf = py as f32;
 
-            for (idx, &cx) in centers.iter().enumerate() {
-                let is_pressed = key.pressed_dot == Some(idx);
-                let is_hovered = key.hovered_dot == Some(idx);
+            if key.controls_style == WindowControlsStyle::MinimalGlyphs {
+                for (idx, &cx) in centers.iter().enumerate() {
+                    let is_pressed = key.pressed_dot == Some(idx);
+                    let is_hovered = key.hovered_dot == Some(idx);
+                    let dx = xf - cx;
+                    let dy = yf - base_cy;
 
-                // При наведении кружок чуть утапливается вниз и слегка сжимается («прожимается»)
-                let (cy, radius) = if is_pressed {
-                    (base_cy + 1.10 * dpi, 5.80 * dpi)
-                } else if is_hovered {
-                    (base_cy + 0.65 * dpi, 5.98 * dpi)
-                } else {
-                    (base_cy, 6.20 * dpi)
-                };
-                let r_sq = radius * radius;
+                    // Плавная плашка подсветки при наведении/нажатии
+                    let pill_r = 8.4 * dpi;
+                    let pill_dist = (dx * dx + dy * dy).sqrt() - pill_r;
+                    if (is_hovered || is_pressed) && pill_dist < 1.0 {
+                        let cov = (0.5 - pill_dist * 0.5).clamp(0.0, 1.0);
+                        let pill_col = if idx == 0 {
+                            if is_pressed {
+                                (196, 24, 36)
+                            } else {
+                                (232, 17, 35)
+                            }
+                        } else if is_dark {
+                            (
+                                panel_rgb.0.saturating_add(34),
+                                panel_rgb.1.saturating_add(36),
+                                panel_rgb.2.saturating_add(42),
+                            )
+                        } else {
+                            (
+                                panel_rgb.0.saturating_sub(24),
+                                panel_rgb.1.saturating_sub(22),
+                                panel_rgb.2.saturating_sub(18),
+                            )
+                        };
+                        let alpha = cov * if idx == 0 { 0.94 } else { 0.85 };
+                        out = (
+                            mix(out.0, pill_col.0, alpha),
+                            mix(out.1, pill_col.1, alpha),
+                            mix(out.2, pill_col.2, alpha),
+                        );
+                    }
 
-                let dx = xf - cx;
-                let dy = yf - cy;
-                let dist = (dx * dx + dy * dy).sqrt() - radius;
-
-                if dist < 1.1 {
-                    let cov = if dist < -1.1 {
-                        1.0
-                    } else {
-                        let mut inside = 0;
-                        for sy in 0..4 {
-                            let oy = dy - 0.375 + (sy as f32) * 0.25;
-                            for sx in 0..4 {
-                                let ox = dx - 0.375 + (sx as f32) * 0.25;
-                                if ox * ox + oy * oy <= r_sq {
-                                    inside += 1;
-                                }
+                    // Геометрический векторный глиф: × (0), — (1), □ (2)
+                    let half = 3.8 * dpi;
+                    let stroke = (0.72 * dpi).max(0.65);
+                    let g_dist = match idx {
+                        0 => {
+                            if dx.abs() <= half + stroke && dy.abs() <= half + stroke {
+                                let d1 = (dx - dy).abs() * std::f32::consts::FRAC_1_SQRT_2;
+                                let d2 = (dx + dy).abs() * std::f32::consts::FRAC_1_SQRT_2;
+                                d1.min(d2) - stroke
+                            } else {
+                                10.0
                             }
                         }
-                        inside as f32 / 16.0
+                        1 => {
+                            let qx = (dx.abs() - half).max(0.0);
+                            let qy = dy.abs();
+                            (qx * qx + qy * qy).sqrt() - stroke
+                        }
+                        _ => {
+                            let half_sq = 3.5 * dpi;
+                            let box_d = dx.abs().max(dy.abs()) - half_sq;
+                            box_d.abs() - stroke * 0.92
+                        }
                     };
 
-                    if cov > 0.0 {
-                        let (mut cr, mut cg, mut cb) = colors[idx];
-
-                        if is_pressed {
-                            // Глубокое затемнение и внутренняя верхняя тень при зажатии кнопки
-                            cr = mix(cr, 12, 0.38);
-                            cg = mix(cg, 12, 0.38);
-                            cb = mix(cb, 16, 0.38);
-                            if dy < 0.0 && dist > -2.0 * dpi {
-                                let inner_sh = ((-dy / radius)
-                                    * ((dist + 2.0 * dpi) / (2.0 * dpi)))
-                                    .clamp(0.0, 1.0)
-                                    * 0.35;
-                                cr = mix(cr, 0, inner_sh);
-                                cg = mix(cg, 0, inner_sh);
-                                cb = mix(cb, 0, inner_sh);
-                            }
-                        } else if is_hovered {
-                            // Мягкое затемнение и ощущение лёгкого «вдавливания» при наведении мыши
-                            cr = mix(cr, 16, 0.24);
-                            cg = mix(cg, 16, 0.24);
-                            cb = mix(cb, 22, 0.24);
-                            if dy < 0.0 && dist > -1.7 * dpi {
-                                let inner_sh = ((-dy / radius)
-                                    * ((dist + 1.7 * dpi) / (1.7 * dpi)))
-                                    .clamp(0.0, 1.0)
-                                    * 0.25;
-                                cr = mix(cr, 8, inner_sh);
-                                cg = mix(cg, 8, inner_sh);
-                                cb = mix(cb, 12, inner_sh);
-                            }
+                    if g_dist < 0.85 {
+                        let cov = (0.55 - g_dist * 0.65).clamp(0.0, 1.0);
+                        let glyph_col = if idx == 0 && (is_hovered || is_pressed) {
+                            (255, 255, 255)
+                        } else if idx == 2 && !allow_maximize {
+                            disabled_col
+                        } else if is_hovered || is_pressed {
+                            key.text_rgb
                         } else {
-                            // В покое — мягкий объёмный блик сверху кружка
-                            let spec =
-                                ((-dy / radius) * 0.65 + 0.25).clamp(0.0, 1.0).powi(2) * 0.16;
-                            cr = mix(cr, 255, spec);
-                            cg = mix(cg, 255, spec);
-                            cb = mix(cb, 255, spec);
-                        }
-
-                        // Чёткая тонкая окантовка кружка
-                        if dist > -0.95 * dpi {
-                            let rim_alpha = if is_pressed || is_hovered { 0.30 } else { 0.18 };
-                            let rim =
-                                ((dist + 0.95 * dpi) / (0.95 * dpi)).clamp(0.0, 1.0) * rim_alpha;
-                            cr = mix(cr, 12, rim);
-                            cg = mix(cg, 12, rim);
-                            cb = mix(cb, 18, rim);
-                        }
-
+                            key.muted_rgb
+                        };
                         out = (
-                            mix(out.0, cr, cov),
-                            mix(out.1, cg, cov),
-                            mix(out.2, cb, cov),
+                            mix(out.0, glyph_col.0, cov),
+                            mix(out.1, glyph_col.1, cov),
+                            mix(out.2, glyph_col.2, cov),
                         );
+                    }
+                }
+            } else {
+                for (idx, &cx) in centers.iter().enumerate() {
+                    let is_pressed = key.pressed_dot == Some(idx);
+                    let is_hovered = key.hovered_dot == Some(idx);
+
+                    let (cy, radius) = if is_pressed {
+                        (base_cy + 1.10 * dpi, 5.80 * dpi)
+                    } else if is_hovered {
+                        (base_cy + 0.65 * dpi, 5.98 * dpi)
+                    } else {
+                        (base_cy, 6.20 * dpi)
+                    };
+                    let r_sq = radius * radius;
+
+                    let dx = xf - cx;
+                    let dy = yf - cy;
+                    let dist = (dx * dx + dy * dy).sqrt() - radius;
+
+                    if dist < 1.1 {
+                        let cov = if dist < -1.1 {
+                            1.0
+                        } else {
+                            let mut inside = 0;
+                            for sy in 0..4 {
+                                let oy = dy - 0.375 + (sy as f32) * 0.25;
+                                for sx in 0..4 {
+                                    let ox = dx - 0.375 + (sx as f32) * 0.25;
+                                    if ox * ox + oy * oy <= r_sq {
+                                        inside += 1;
+                                    }
+                                }
+                            }
+                            inside as f32 / 16.0
+                        };
+
+                        if cov > 0.0 {
+                            let (mut cr, mut cg, mut cb) = colors[idx];
+
+                            if is_pressed {
+                                cr = mix(cr, 12, 0.38);
+                                cg = mix(cg, 12, 0.38);
+                                cb = mix(cb, 16, 0.38);
+                                if dy < 0.0 && dist > -2.0 * dpi {
+                                    let inner_sh = ((-dy / radius)
+                                        * ((dist + 2.0 * dpi) / (2.0 * dpi)))
+                                        .clamp(0.0, 1.0)
+                                        * 0.35;
+                                    cr = mix(cr, 0, inner_sh);
+                                    cg = mix(cg, 0, inner_sh);
+                                    cb = mix(cb, 0, inner_sh);
+                                }
+                            } else if is_hovered {
+                                cr = mix(cr, 16, 0.24);
+                                cg = mix(cg, 16, 0.24);
+                                cb = mix(cb, 22, 0.24);
+                                if dy < 0.0 && dist > -1.7 * dpi {
+                                    let inner_sh = ((-dy / radius)
+                                        * ((dist + 1.7 * dpi) / (1.7 * dpi)))
+                                        .clamp(0.0, 1.0)
+                                        * 0.25;
+                                    cr = mix(cr, 8, inner_sh);
+                                    cg = mix(cg, 8, inner_sh);
+                                    cb = mix(cb, 12, inner_sh);
+                                }
+                            } else {
+                                let spec =
+                                    ((-dy / radius) * 0.65 + 0.25).clamp(0.0, 1.0).powi(2) * 0.16;
+                                cr = mix(cr, 255, spec);
+                                cg = mix(cg, 255, spec);
+                                cb = mix(cb, 255, spec);
+                            }
+
+                            if dist > -0.95 * dpi {
+                                let rim_alpha = if is_pressed || is_hovered { 0.30 } else { 0.18 };
+                                let rim = ((dist + 0.95 * dpi) / (0.95 * dpi)).clamp(0.0, 1.0)
+                                    * rim_alpha;
+                                cr = mix(cr, 12, rim);
+                                cg = mix(cg, 12, rim);
+                                cb = mix(cb, 18, rim);
+                            }
+
+                            out = (
+                                mix(out.0, cr, cov),
+                                mix(out.1, cg, cov),
+                                mix(out.2, cb, cov),
+                            );
+                        }
                     }
                 }
             }

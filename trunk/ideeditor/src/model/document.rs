@@ -1,3 +1,5 @@
+use crate::model::history::CommandHistory;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -23,6 +25,10 @@ pub struct Document {
     pub revision: u64,
     /// Кодировка документа
     pub encoding: &'static str,
+    /// Активные точки останова (1-базовые номера строк)
+    pub breakpoints: HashSet<usize>,
+    /// Двухстековая история редактирования по паттерну «Команда»
+    pub history: CommandHistory,
 }
 
 impl Document {
@@ -38,6 +44,8 @@ impl Document {
             is_dirty: false,
             revision: 0,
             encoding: "UTF-8",
+            breakpoints: HashSet::new(),
+            history: CommandHistory::default(),
         }
     }
 
@@ -64,6 +72,8 @@ impl Document {
             is_dirty: false,
             revision: 0,
             encoding: "UTF-8",
+            breakpoints: HashSet::new(),
+            history: CommandHistory::default(),
         })
     }
 
@@ -162,6 +172,33 @@ impl Document {
         } else {
             self.current_content.split('\n').count()
         }
+    }
+
+    /// Переключает точку останова и возвращает `true`, если она стала активной.
+    pub fn toggle_breakpoint(&mut self, line: usize) -> bool {
+        if line == 0 {
+            return false;
+        }
+        if !self.breakpoints.insert(line) {
+            self.breakpoints.remove(&line);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Возвращает точки останова по возрастанию для панели информации.
+    pub fn sorted_breakpoints(&self) -> Vec<usize> {
+        let mut lines: Vec<_> = self.breakpoints.iter().copied().collect();
+        lines.sort_unstable();
+        lines
+    }
+
+    /// Удаляет точки останова, оказавшиеся за концом документа после правок.
+    pub fn clamp_breakpoints(&mut self, total_lines: usize) {
+        let last_line = total_lines.max(1);
+        self.breakpoints
+            .retain(|line| *line >= 1 && *line <= last_line);
     }
 }
 
@@ -343,5 +380,19 @@ mod tests {
     fn opening_nonexistent_file_returns_err_instead_of_panic() {
         let result = Document::open_from_path(1, "nonexistent_dir_12345/missing.rs");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn breakpoints_toggle_sort_and_clamp() {
+        let mut doc = Document::new_empty(1, 1);
+        assert!(doc.toggle_breakpoint(8));
+        assert!(doc.toggle_breakpoint(2));
+        assert!(!doc.toggle_breakpoint(8));
+        assert!(!doc.toggle_breakpoint(0));
+        assert_eq!(doc.sorted_breakpoints(), vec![2]);
+
+        doc.toggle_breakpoint(12);
+        doc.clamp_breakpoints(5);
+        assert_eq!(doc.sorted_breakpoints(), vec![2]);
     }
 }

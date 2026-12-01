@@ -7,3 +7,7 @@ edition = "2024"
 fltk = { version = "^1.5", features = ["fltk-bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+regex = "1"
+
+[dev-dependencies]
+tempfile = "3"
