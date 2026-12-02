@@ -1,20 +1,24 @@
 use fltk::{
     app,
+    button::Button,
     dialog::{FileDialog, FileDialogAction, FileDialogOptions, FileDialogType},
-    draw,
-    enums::{Align, Color, Event, FrameType, Key, Shortcut},
+    enums::{Align, Color, Event, Font, FrameType, Key, Shortcut},
     frame::Frame,
-    group::{Flex, FlexType, Tabs, TabsOverflow},
+    group::{Flex, FlexType, Group},
     menu::{MenuBar, MenuFlag},
     prelude::*,
+    widget::Widget,
     window::Window,
 };
 use ideeditor::{
     model::{
-        analyzer::{SearchMatch, extract_symbols, find_all_matches, replace_all, replace_single},
+        analyzer::{
+            SearchMatch, SourceLanguage, extract_symbols_for_document, find_all_matches,
+            replace_all, replace_single,
+        },
         async_highlighter::{BackgroundHighlighter, HighlightRequest},
         document::Workspace,
-        formatter::format_rust_code,
+        formatter::{format_python_code, format_rust_code},
         history::TextEditCommand,
         runner::{BackgroundRunner, RunOutput, RunRequest, find_cargo_manifest},
         style_config::{
@@ -30,19 +34,95 @@ use ideeditor::{
         editor_tab::{AppMsg, EditorTab},
         sidebar::{CodeSidebar, SIDEBAR_WIDTH},
         style_dialog::StyleDialog,
+        tab_bar::{IDE_TAB_BAR_HEIGHT, IdeTabBar},
         theme::{
             apply_global_fltk_theme, configure_frameless_os_window, draw_frameless_window_border,
-            draw_glass_bar_background, fltk_rgb, register_custom_frames,
+            draw_glass_bar_background, fltk_rgb, register_custom_frames, style_button,
         },
-        titlebar::{CustomTitleBar, TITLEBAR_HEIGHT, create_resize_grip},
+        titlebar::{
+            CustomTitleBar, SplitterAxis, TITLEBAR_HEIGHT, create_panel_splitter,
+            create_resize_grip,
+        },
     },
 };
-use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
+use serde::{Deserialize, Serialize};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    fs, io,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
-const TAB_HEADER_HEIGHT: i32 = 28;
+const PANEL_SPLITTER_THICKNESS: i32 = 6;
+const LAYOUT_CONFIG_FILENAME: &str = "editor_layout.json";
+const INITIAL_WINDOW_WIDTH: i32 = 1180;
+const MIN_SIDEBAR_WIDTH: i32 = 155;
+const MAX_SIDEBAR_WIDTH: i32 = 400;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+struct EditorLayout {
+    sidebar_visible: bool,
+    sidebar_width: i32,
+}
+
+impl Default for EditorLayout {
+    fn default() -> Self {
+        Self {
+            sidebar_visible: false,
+            sidebar_width: SIDEBAR_WIDTH,
+        }
+    }
+}
+
+impl EditorLayout {
+    fn load(path: &Path) -> Self {
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(self, path: &Path) -> io::Result<()> {
+        fs::write(path, serde_json::to_vec_pretty(&self)?)
+    }
+}
+
+fn clamp_sidebar_width(width: i32, available: i32) -> i32 {
+    width.clamp(
+        MIN_SIDEBAR_WIDTH,
+        (available - 320).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH),
+    )
+}
 const FILE_DIALOG_FILTER: &str =
-    "Исходные файлы и текст\t*.{rs,txt,md,toml,json,c,cpp,h,py}\nВсе файлы\t*";
+    "Исходные файлы и текст\t*.{rs,c,cpp,cc,cxx,h,hpp,hh,py,pyw,txt,md,toml,json}\nВсе файлы\t*";
 const JSON_THEME_DIALOG_FILTER: &str = "Цветовые схемы JSON\t*.json\nВсе файлы\t*";
+
+#[derive(Clone)]
+struct EditorTabsHost {
+    bar: IdeTabBar,
+    stack: Group,
+}
+
+impl EditorTabsHost {
+    fn redraw(&mut self) {
+        self.bar.widget.redraw();
+        self.stack.redraw();
+    }
+}
+
+#[derive(Clone)]
+struct BottomDock {
+    splitter: Widget,
+    height: Rc<Cell<i32>>,
+}
+
+#[derive(Clone)]
+struct StatusCornerWidgets {
+    language_label: Frame,
+    console_btn: Button,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloseDecision {
@@ -61,11 +141,12 @@ struct MainChromeWidgets<'a> {
     wind: &'a mut Window,
     titlebar: &'a mut CustomTitleBar,
     menubar: &'a mut MenuBar,
-    tabs: &'a mut Tabs,
+    tabs: &'a mut EditorTabsHost,
     sidebar: &'a mut CodeSidebar,
     bottom_panel: &'a mut BottomPanel,
     status_row: &'a mut Flex,
     status_bar: &'a mut Frame,
+    status_corner: Option<&'a mut StatusCornerWidgets>,
     grip_color: &'a Rc<RefCell<(u8, u8, u8)>>,
     live_cfg: &'a Rc<RefCell<EditorStyleConfig>>,
 }
@@ -91,26 +172,29 @@ fn main() {
     let mut workspace = Workspace::new();
     let mut tabs_ui: Vec<EditorTab> = Vec::new();
     let mut build_states: HashMap<usize, BuildState> = HashMap::new();
-    let mut sidebar_visible = true;
-    let mut bottom_visible = true;
+    let mut running_doc_id = None;
+    let layout_path = Path::new(LAYOUT_CONFIG_FILENAME);
+    let initial_layout = EditorLayout::load(layout_path);
+    let mut sidebar_visible = initial_layout.sidebar_visible;
+    let mut bottom_visible = false;
 
     let mut wind = Window::default()
-        .with_size(1180, 780)
+        .with_size(INITIAL_WINDOW_WIDTH, 780)
         .with_label("Rust Text Editor")
         .center_screen();
     wind.set_border(false);
     wind.make_resizable(true);
+    wind.size_range(720, 400, 0, 0);
 
     let mut outer = Flex::default_fill().with_type(FlexType::Column);
     outer.set_margins(1, 1, 1, 1);
     outer.set_pad(0);
 
     let mut menubar_holder: Option<MenuBar> = None;
-    let mut titlebar = CustomTitleBar::new(
+    let mut titlebar = CustomTitleBar::new_ide_header(
         &wind,
-        "Rust Text Editor",
         &style_config,
-        true,
+        sender,
         move || sender.send(AppMsg::AppExit),
         |bar| {
             let mut menu = MenuBar::default();
@@ -302,7 +386,7 @@ fn main() {
             }
 
             menu.add_emit(
-                "Сборка/Скомпилировать и запустить\t",
+                "Сборка/Запустить текущий файл\t",
                 Shortcut::from_key(Key::F9),
                 MenuFlag::Normal,
                 sender,
@@ -316,50 +400,180 @@ fn main() {
     let mut menubar = menubar_holder.expect("MenuBar создан внутри шапки");
     outer.fixed(&titlebar.bar, TITLEBAR_HEIGHT);
 
+    let sidebar_width = Rc::new(Cell::new(clamp_sidebar_width(
+        initial_layout.sidebar_width,
+        INITIAL_WINDOW_WIDTH,
+    )));
+    let bottom_height = Rc::new(Cell::new(BOTTOM_PANEL_HEIGHT));
+
     let mut center_row = Flex::default().with_type(FlexType::Row);
     center_row.set_pad(0);
 
     let mut sidebar = CodeSidebar::new(&style_config, sender);
-    center_row.fixed(&sidebar.root, SIDEBAR_WIDTH);
+    center_row.fixed(&sidebar.root, sidebar_width.get());
+
+    // Интерактивный вертикальный разделитель `↔` для изменения ширины панели «Структура кода»
+    let mut sidebar_splitter = {
+        let cur_w = Rc::clone(&sidebar_width);
+        let drag_w = Rc::clone(&sidebar_width);
+        let reset_w = Rc::clone(&sidebar_width);
+        let mut center_drag = center_row.clone();
+        let sidebar_drag = sidebar.root.clone();
+        let mut win_drag = wind.clone();
+        let mut center_reset = center_row.clone();
+        let sidebar_reset = sidebar.root.clone();
+        let mut win_reset = wind.clone();
+        create_panel_splitter(
+            &wind,
+            SplitterAxis::Vertical,
+            Rc::clone(&live_cfg),
+            move || cur_w.get(),
+            move |raw_w| {
+                if raw_w < 75 {
+                    sender.send(AppMsg::ToggleSidebar);
+                    return;
+                }
+                let clamped = clamp_sidebar_width(raw_w, center_drag.w());
+                if clamped != drag_w.get() {
+                    drag_w.set(clamped);
+                    center_drag.fixed(&sidebar_drag, clamped);
+                    center_drag.layout();
+                    win_drag.redraw();
+                }
+            },
+            move || {
+                reset_w.set(SIDEBAR_WIDTH);
+                center_reset.fixed(&sidebar_reset, SIDEBAR_WIDTH);
+                center_reset.layout();
+                win_reset.redraw();
+            },
+        )
+    };
+    center_row.fixed(&sidebar_splitter, PANEL_SPLITTER_THICKNESS);
 
     let mut work_area = Flex::default().with_type(FlexType::Column);
     work_area.set_pad(0);
 
-    let mut tabs = Tabs::default();
-    tabs.set_frame(FrameType::FlatBox);
-    tabs.handle_overflow(TabsOverflow::Pulldown);
-    tabs.end();
-    tabs.emit(sender, AppMsg::TabSwitched);
-    tabs.resize_callback(|tab_group, x, y, w, h| {
-        for child in tab_group.clone().into_iter() {
+    // 1. Современная полоса вкладок с кнопкой закрытия `×` на каждой вкладке и кнопкой `+`
+    let tab_bar = IdeTabBar::new(&style_config, sender);
+    work_area.fixed(&tab_bar.widget, IDE_TAB_BAR_HEIGHT);
+
+    // 2. Стек вкладок редактора (без устаревшей шапки `Fl_Tabs`)
+    let mut editor_stack = Group::default();
+    editor_stack.set_frame(FrameType::FlatBox);
+    editor_stack.end();
+    editor_stack.resize_callback(|grp, x, y, w, h| {
+        for child in grp.clone().into_iter() {
             if let Some(mut group) = child.as_group() {
-                group.resize(x, y + TAB_HEADER_HEIGHT, w, (h - TAB_HEADER_HEIGHT).max(10));
+                group.resize(x, y, w, h.max(10));
             }
         }
     });
+    let mut tabs = EditorTabsHost {
+        bar: tab_bar,
+        stack: editor_stack,
+    };
+
+    // 3. Интерактивный горизонтальный разделитель `↕` для изменения высоты нижней консоли / поиска
+    let bottom_root_slot: Rc<RefCell<Option<Flex>>> = Rc::new(RefCell::new(None));
+    let bottom_splitter = {
+        let cur_h = Rc::clone(&bottom_height);
+        let drag_h = Rc::clone(&bottom_height);
+        let reset_h = Rc::clone(&bottom_height);
+        let slot_drag = Rc::clone(&bottom_root_slot);
+        let slot_reset = Rc::clone(&bottom_root_slot);
+        let mut work_drag = work_area.clone();
+        let mut win_drag = wind.clone();
+        let mut work_reset = work_area.clone();
+        let mut win_reset = wind.clone();
+        create_panel_splitter(
+            &wind,
+            SplitterAxis::Horizontal,
+            Rc::clone(&live_cfg),
+            move || cur_h.get(),
+            move |raw_h| {
+                if raw_h < 65 {
+                    sender.send(AppMsg::HideBottomPanel);
+                    return;
+                }
+                let max_h = (work_drag.h() - IDE_TAB_BAR_HEIGHT - 110).max(120);
+                let clamped = raw_h.clamp(105, max_h);
+                if clamped != drag_h.get()
+                    && let Some(bottom_root) = slot_drag.borrow().as_ref()
+                {
+                    drag_h.set(clamped);
+                    work_drag.fixed(bottom_root, clamped);
+                    work_drag.layout();
+                    win_drag.redraw();
+                }
+            },
+            move || {
+                if let Some(bottom_root) = slot_reset.borrow().as_ref() {
+                    reset_h.set(BOTTOM_PANEL_HEIGHT);
+                    work_reset.fixed(bottom_root, BOTTOM_PANEL_HEIGHT);
+                    work_reset.layout();
+                    win_reset.redraw();
+                }
+            },
+        )
+    };
+    work_area.fixed(&bottom_splitter, PANEL_SPLITTER_THICKNESS);
 
     let mut bottom_panel = BottomPanel::new(&style_config, sender);
-    work_area.fixed(&bottom_panel.root, BOTTOM_PANEL_HEIGHT);
+    *bottom_root_slot.borrow_mut() = Some(bottom_panel.root.clone());
+    work_area.fixed(&bottom_panel.root, bottom_height.get());
     work_area.end();
     center_row.end();
 
+    let mut bottom_dock = BottomDock {
+        splitter: bottom_splitter,
+        height: Rc::clone(&bottom_height),
+    };
+
     let mut status_row = Flex::default().with_type(FlexType::Row);
     status_row.set_frame(FrameType::NoBox);
-    status_row.set_margins(8, 0, 2, 0);
-    status_row.set_pad(4);
+    status_row.set_margins(8, 2, 2, 2);
+    status_row.set_pad(6);
 
     let mut status_bar = Frame::default();
     status_bar.set_frame(FrameType::NoBox);
-    status_bar.set_align(Align::Left | Align::Inside);
-    status_bar.set_label_size(13);
+    status_bar.set_align(Align::Left | Align::Inside | Align::Clip);
+    status_bar.set_label_size(12);
+
+    let mut language_label = Frame::default();
+    language_label.set_frame(FrameType::NoBox);
+    language_label.set_align(Align::Right | Align::Inside);
+    language_label.set_label_font(Font::HelveticaBold);
+    language_label.set_label_size(11);
+    status_row.fixed(&language_label, 108);
+
+    let mut status_console_btn = Button::default().with_label("Вывод");
+    status_console_btn.set_label_size(11);
+    status_console_btn.set_tooltip("Открыть или скрыть вывод программы");
+    status_console_btn.emit(sender, AppMsg::ToggleTerminalCorner);
+    status_row.fixed(&status_console_btn, 126);
 
     let (resize_grip, grip_color) = create_resize_grip(&wind, &style_config);
-    status_row.fixed(&resize_grip, 20);
+    status_row.fixed(&resize_grip, 18);
     status_row.end();
-    outer.fixed(&status_row, 26);
+    outer.fixed(&status_row, 28);
+
+    let mut status_corner = StatusCornerWidgets {
+        language_label,
+        console_btn: status_console_btn,
+    };
 
     outer.end();
     wind.end();
+    set_sidebar_visible(
+        &mut center_row,
+        &mut sidebar,
+        &mut sidebar_splitter,
+        sidebar_width.get(),
+        sidebar_visible,
+    );
+    bottom_panel.show_info_mode();
+    set_bottom_visible(&mut work_area, &mut bottom_panel, &mut bottom_dock, false);
 
     {
         let config = Rc::clone(&live_cfg);
@@ -385,53 +599,9 @@ fn main() {
     }
     {
         let config = Rc::clone(&live_cfg);
-        let draw_sidebar_root = sidebar.root.clone();
-        let draw_bottom_root = bottom_panel.root.clone();
-        let draw_tabs = tabs.clone();
         wind.draw(move |window| {
             window.draw_children();
             let cfg = config.borrow();
-            let chrome = cfg.chrome_palette();
-
-            // Чёткие тематические разделители панелей (без синего оттенка на тёплых / OLED палитрах)
-            draw::set_draw_rgb_color(
-                chrome.border_rgb.0,
-                chrome.border_rgb.1,
-                chrome.border_rgb.2,
-            );
-            if draw_sidebar_root.visible() && draw_sidebar_root.w() > 4 {
-                let sx = draw_sidebar_root.x() + draw_sidebar_root.w() - 1;
-                draw::draw_yxline(
-                    sx,
-                    draw_sidebar_root.y(),
-                    draw_sidebar_root.y() + draw_sidebar_root.h() - 1,
-                );
-            }
-            if draw_bottom_root.visible() && draw_bottom_root.h() > 4 {
-                let by = draw_bottom_root.y();
-                draw::draw_xyline(
-                    draw_bottom_root.x(),
-                    by,
-                    draw_bottom_root.x() + draw_bottom_root.w() - 1,
-                );
-            }
-
-            // Фирменная 2px акцентная полоса активной вкладки для Zed Sharp и Neon Outlined
-            if matches!(cfg.ui_skin, UiSkin::ZedSharp | UiSkin::NeonOutlined) && draw_tabs.w() > 8 {
-                let strip_y = draw_tabs.y() + TAB_HEADER_HEIGHT;
-                let (ar, ag, ab) = if cfg.ui_skin == UiSkin::NeonOutlined {
-                    chrome.neon_rgb
-                } else {
-                    (
-                        ((chrome.neon_rgb.0 as u16 * 3 + cfg.background_rgb.0 as u16) / 4) as u8,
-                        ((chrome.neon_rgb.1 as u16 * 3 + cfg.background_rgb.1 as u16) / 4) as u8,
-                        ((chrome.neon_rgb.2 as u16 * 3 + cfg.background_rgb.2 as u16) / 4) as u8,
-                    )
-                };
-                draw::set_draw_rgb_color(ar, ag, ab);
-                draw::draw_rectf(draw_tabs.x(), strip_y, draw_tabs.w(), 2);
-            }
-
             draw_frameless_window_border(window.w(), window.h(), &cfg);
         });
     }
@@ -447,6 +617,7 @@ fn main() {
             bottom_panel: &mut bottom_panel,
             status_row: &mut status_row,
             status_bar: &mut status_bar,
+            status_corner: Some(&mut status_corner),
             grip_color: &grip_color,
             live_cfg: &live_cfg,
         };
@@ -468,15 +639,43 @@ fn main() {
         &style_config,
         sender,
     );
+    for arg in std::env::args_os().skip(1) {
+        let candidate = PathBuf::from(arg);
+        if let Err(error) = open_document_path(
+            &mut workspace,
+            &mut tabs,
+            &mut tabs_ui,
+            &style_config,
+            &highlighter,
+            sender,
+            candidate,
+        ) {
+            bottom_panel.report_error(&error);
+        }
+    }
+    if bottom_panel.take_error_reveal_request() {
+        show_bottom_panel(
+            &mut work_area,
+            &mut bottom_panel,
+            &mut bottom_dock,
+            &mut bottom_visible,
+        );
+        bottom_panel.show_info_mode();
+    }
     let mut console_doc_id = workspace.active_doc().map(|doc| doc.id);
     let mut last_symbol_state: Option<(usize, u64)> = None;
     refresh_workspace_ui(
         &workspace,
         &tabs_ui,
+        &mut tabs,
+        &style_config,
+        sidebar_visible,
+        bottom_visible,
         &mut wind,
         &mut titlebar,
         &mut status_row,
         &mut status_bar,
+        &mut status_corner,
         &mut sidebar,
         &mut bottom_panel,
         &mut last_symbol_state,
@@ -488,6 +687,7 @@ fn main() {
 
         while let Some(message) = receiver.recv() {
             handled_any = true;
+            invalidate_stale_search(&workspace, &mut tabs_ui, &mut bottom_panel);
             match message {
                 AppMsg::FileNew => {
                     spawn_empty_tab(
@@ -507,8 +707,13 @@ fn main() {
                         &highlighter,
                         sender,
                     ) {
-                        show_bottom_panel(&mut work_area, &mut bottom_panel, &mut bottom_visible);
-                        report_error(&mut bottom_panel, &error);
+                        show_bottom_panel(
+                            &mut work_area,
+                            &mut bottom_panel,
+                            &mut bottom_dock,
+                            &mut bottom_visible,
+                        );
+                        bottom_panel.report_error(&error);
                     }
                 }
                 AppMsg::FileSave | AppMsg::FileSaveAs => {
@@ -521,22 +726,34 @@ fn main() {
                             doc_id,
                             force_save_as,
                         ) {
-                            report_error(&mut bottom_panel, &error);
+                            show_bottom_panel(
+                                &mut work_area,
+                                &mut bottom_panel,
+                                &mut bottom_dock,
+                                &mut bottom_visible,
+                            );
+                            bottom_panel.report_error(&error);
+                        } else {
+                            // Смена расширения при «Сохранить как...» может сменить язык в панели структуры
+                            last_symbol_state = None;
+                        }
+                    }
+                }
+                AppMsg::ActivateTab(doc_id) => {
+                    if workspace.get(doc_id).is_some() {
+                        workspace.set_active(doc_id);
+                        activate_tab_ui(&mut tabs, &mut tabs_ui, doc_id);
+                        if let Some(tab) = tabs_ui.iter_mut().find(|t| t.doc_id == doc_id) {
+                            if let Some(cursor) = workspace.get(doc_id).map(|doc| doc.cursor_pos) {
+                                tab.editor.set_insert_position(cursor);
+                            }
+                            tab.refresh_cursor_decorations();
                         }
                     }
                 }
                 AppMsg::TabSwitched => {
-                    if let Some(selected) = tabs.value()
-                        && let Some(tab) = tabs_ui
-                            .iter_mut()
-                            .find(|tab| tab.container.as_widget_ptr() == selected.as_widget_ptr())
-                    {
-                        workspace.set_active(tab.doc_id);
-                        if let Some(cursor) = workspace.get(tab.doc_id).map(|doc| doc.cursor_pos) {
-                            tab.editor.set_insert_position(cursor);
-                        }
-                        let _ = tab.editor.take_focus();
-                        tab.refresh_cursor_decorations();
+                    if let Some(doc_id) = workspace.active_doc().map(|doc| doc.id) {
+                        activate_tab_ui(&mut tabs, &mut tabs_ui, doc_id);
                     }
                 }
                 AppMsg::CursorMoved(doc_id) => {
@@ -555,7 +772,6 @@ fn main() {
                         &mut workspace,
                         &mut tabs_ui,
                         &highlighter,
-                        &mut bottom_panel,
                     );
                     tabs.redraw();
                 }
@@ -566,7 +782,6 @@ fn main() {
                         &mut workspace,
                         &mut tabs_ui,
                         &highlighter,
-                        &mut bottom_panel,
                     );
                     tabs.redraw();
                 }
@@ -590,7 +805,7 @@ fn main() {
                         if let Err(error) =
                             replay_history(doc_id, redo, &mut workspace, &mut tabs_ui, &highlighter)
                         {
-                            report_error(&mut bottom_panel, &error);
+                            bottom_panel.report_error(&error);
                         }
                         tabs.redraw();
                     }
@@ -613,11 +828,26 @@ fn main() {
                 }
                 AppMsg::FormatCode => {
                     if let Some(doc_id) = workspace.active_doc().map(|doc| doc.id) {
-                        let source = workspace
+                        let (source, lang) = workspace
                             .get(doc_id)
-                            .map(|doc| doc.current_content.clone())
-                            .unwrap_or_default();
-                        let formatted = format_rust_code(&source);
+                            .map(|doc| {
+                                let lang = SourceLanguage::from_path_and_text(
+                                    doc.file_path.as_deref(),
+                                    &doc.current_content,
+                                );
+                                (doc.current_content.clone(), lang)
+                            })
+                            .unwrap_or_else(|| (String::new(), SourceLanguage::Rust));
+                        let formatted = match lang {
+                            SourceLanguage::Rust => format_rust_code(&source),
+                            SourceLanguage::Python => format_python_code(&source),
+                            SourceLanguage::C | SourceLanguage::Cpp | SourceLanguage::PlainText => {
+                                fltk::dialog::message_default(
+                                    "Автоформатирование доступно только для Rust и Python.",
+                                );
+                                continue;
+                            }
+                        };
                         let cursor = workspace.get(doc_id).map(|doc| doc.cursor_pos).unwrap_or(0);
                         if let Err(error) = apply_atomic_text_change(
                             doc_id,
@@ -627,7 +857,7 @@ fn main() {
                             &mut tabs_ui,
                             &highlighter,
                         ) {
-                            report_error(&mut bottom_panel, &error);
+                            bottom_panel.report_error(&error);
                         } else {
                             bottom_panel.append_log("Код автоматически выровнен.", None);
                         }
@@ -649,22 +879,64 @@ fn main() {
                 }
                 AppMsg::ToggleSidebar => {
                     sidebar_visible = !sidebar_visible;
-                    set_sidebar_visible(&mut center_row, &mut sidebar, sidebar_visible);
+                    set_sidebar_visible(
+                        &mut center_row,
+                        &mut sidebar,
+                        &mut sidebar_splitter,
+                        sidebar_width.get(),
+                        sidebar_visible,
+                    );
                 }
                 AppMsg::ToggleBottomPanel => {
                     bottom_visible = !bottom_visible;
-                    set_bottom_visible(&mut work_area, &mut bottom_panel, bottom_visible);
+                    set_bottom_visible(
+                        &mut work_area,
+                        &mut bottom_panel,
+                        &mut bottom_dock,
+                        bottom_visible,
+                    );
+                }
+                AppMsg::ToggleTerminalCorner => {
+                    if !bottom_visible {
+                        show_bottom_panel(
+                            &mut work_area,
+                            &mut bottom_panel,
+                            &mut bottom_dock,
+                            &mut bottom_visible,
+                        );
+                        bottom_panel.show_info_mode();
+                    } else if !bottom_panel.is_info_mode() {
+                        bottom_panel.show_info_mode();
+                    } else {
+                        bottom_visible = false;
+                        set_bottom_visible(
+                            &mut work_area,
+                            &mut bottom_panel,
+                            &mut bottom_dock,
+                            false,
+                        );
+                    }
                 }
                 AppMsg::HideBottomPanel => {
                     bottom_visible = false;
-                    set_bottom_visible(&mut work_area, &mut bottom_panel, false);
+                    set_bottom_visible(&mut work_area, &mut bottom_panel, &mut bottom_dock, false);
                 }
                 AppMsg::ShowSearchPanel => {
-                    show_bottom_panel(&mut work_area, &mut bottom_panel, &mut bottom_visible);
+                    show_bottom_panel(
+                        &mut work_area,
+                        &mut bottom_panel,
+                        &mut bottom_dock,
+                        &mut bottom_visible,
+                    );
                     bottom_panel.show_search_mode();
                 }
                 AppMsg::ShowInfoPanel => {
-                    show_bottom_panel(&mut work_area, &mut bottom_panel, &mut bottom_visible);
+                    show_bottom_panel(
+                        &mut work_area,
+                        &mut bottom_panel,
+                        &mut bottom_dock,
+                        &mut bottom_visible,
+                    );
                     bottom_panel.show_info_mode();
                 }
                 AppMsg::SidebarSymbolChosen => {
@@ -677,6 +949,7 @@ fn main() {
                 AppMsg::SearchFind => {
                     execute_search(&workspace, &mut tabs_ui, &mut bottom_panel);
                 }
+                AppMsg::SearchQueryChanged => {} // Устаревшие результаты уже очищены перед обработкой события.
                 AppMsg::SearchNext => {
                     if bottom_panel.search_match_count() == 0 {
                         execute_search(&workspace, &mut tabs_ui, &mut bottom_panel);
@@ -724,10 +997,13 @@ fn main() {
                             sender,
                         )
                     {
-                        report_error(&mut bottom_panel, &error);
+                        bottom_panel.report_error(&error);
                     }
                 }
                 AppMsg::RunCurrent => {
+                    if running_doc_id.is_some() {
+                        continue;
+                    }
                     let Some(doc_id) = workspace.active_doc().map(|doc| doc.id) else {
                         continue;
                     };
@@ -747,9 +1023,10 @@ fn main() {
                                 show_bottom_panel(
                                     &mut work_area,
                                     &mut bottom_panel,
+                                    &mut bottom_dock,
                                     &mut bottom_visible,
                                 );
-                                report_error(&mut bottom_panel, &error);
+                                bottom_panel.report_error(&error);
                                 false
                             }
                         }
@@ -761,23 +1038,38 @@ fn main() {
                         && let Some(path) =
                             workspace.get(doc_id).and_then(|doc| doc.file_path.clone())
                     {
-                        show_bottom_panel(&mut work_area, &mut bottom_panel, &mut bottom_visible);
-                        bottom_panel.show_info_mode();
                         build_states.insert(doc_id, BuildState::Running(path.clone()));
-                        console_doc_id = Some(doc_id);
-                        display_build_state(doc_id, &build_states, &mut bottom_panel);
-                        if let Err(error) = runner.submit(RunRequest {
+                        match runner.submit(RunRequest {
                             doc_id,
                             file_path: path,
                         }) {
-                            build_states.insert(doc_id, BuildState::Failed(error));
-                            display_build_state(doc_id, &build_states, &mut bottom_panel);
+                            Ok(()) => running_doc_id = Some(doc_id),
+                            Err(error) => {
+                                build_states.insert(doc_id, BuildState::Failed(error));
+                                show_bottom_panel(
+                                    &mut work_area,
+                                    &mut bottom_panel,
+                                    &mut bottom_dock,
+                                    &mut bottom_visible,
+                                );
+                                bottom_panel.show_info_mode();
+                            }
                         }
+                        console_doc_id = Some(doc_id);
+                        display_build_state(doc_id, &build_states, &mut bottom_panel);
                     }
                 }
                 AppMsg::RunnerReady => {
                     while let Some(response) = runner.try_recv() {
                         let doc_id = response.doc_id;
+                        if running_doc_id == Some(doc_id) {
+                            running_doc_id = None;
+                        }
+                        if workspace.get(doc_id).is_none() {
+                            continue;
+                        }
+                        let reveal_output =
+                            !matches!(&response.result, Ok(output) if output.success);
                         let state = match response.result {
                             Ok(output) => BuildState::Finished(output),
                             Err(error) => BuildState::Failed(error),
@@ -785,12 +1077,15 @@ fn main() {
                         build_states.insert(doc_id, state);
 
                         if workspace.active_doc().is_some_and(|doc| doc.id == doc_id) {
-                            show_bottom_panel(
-                                &mut work_area,
-                                &mut bottom_panel,
-                                &mut bottom_visible,
-                            );
-                            bottom_panel.show_info_mode();
+                            if reveal_output {
+                                show_bottom_panel(
+                                    &mut work_area,
+                                    &mut bottom_panel,
+                                    &mut bottom_dock,
+                                    &mut bottom_visible,
+                                );
+                                bottom_panel.show_info_mode();
+                            }
                             console_doc_id = Some(doc_id);
                             display_build_state(doc_id, &build_states, &mut bottom_panel);
                         }
@@ -1003,9 +1298,10 @@ fn main() {
                             show_bottom_panel(
                                 &mut work_area,
                                 &mut bottom_panel,
+                                &mut bottom_dock,
                                 &mut bottom_visible,
                             );
-                            report_error(&mut bottom_panel, &error);
+                            bottom_panel.report_error(&error);
                         }
                     }
                 }
@@ -1043,16 +1339,22 @@ fn main() {
                                 show_bottom_panel(
                                     &mut work_area,
                                     &mut bottom_panel,
+                                    &mut bottom_dock,
                                     &mut bottom_visible,
                                 );
-                                report_error(&mut bottom_panel, &error);
+                                bottom_panel.report_error(&error);
                             }
                         }
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        show_bottom_panel(&mut work_area, &mut bottom_panel, &mut bottom_visible);
-                        report_error(&mut bottom_panel, &error);
+                        show_bottom_panel(
+                            &mut work_area,
+                            &mut bottom_panel,
+                            &mut bottom_dock,
+                            &mut bottom_visible,
+                        );
+                        bottom_panel.report_error(&error);
                     }
                 },
                 AppMsg::StyleFontChanged => {
@@ -1188,8 +1490,13 @@ fn main() {
                         );
                     }
                 }
-                AppMsg::CloseActiveTab => {
-                    if let Some(doc_id) = workspace.active_doc().map(|doc| doc.id)
+                AppMsg::CloseActiveTab | AppMsg::CloseTab(_) => {
+                    let target_doc_id = match message {
+                        AppMsg::CloseTab(id) => Some(id),
+                        _ => workspace.active_doc().map(|doc| doc.id),
+                    };
+                    if let Some(doc_id) = target_doc_id
+                        && workspace.get(doc_id).is_some()
                         && confirm_close_doc(
                             &mut workspace,
                             &mut tabs,
@@ -1237,6 +1544,15 @@ fn main() {
                         }
                     }
                     if can_exit {
+                        let layout = EditorLayout {
+                            sidebar_visible,
+                            sidebar_width: sidebar_width.get(),
+                        };
+                        if layout != initial_layout
+                            && let Err(error) = layout.save(layout_path)
+                        {
+                            eprintln!("Не удалось сохранить раскладку окна: {error}");
+                        }
                         should_quit = true;
                         style_dialog.hide();
                         app.quit();
@@ -1249,24 +1565,50 @@ fn main() {
         if should_quit || !handled_any {
             continue;
         }
+        invalidate_stale_search(&workspace, &mut tabs_ui, &mut bottom_panel);
 
+        let reveal_error = bottom_panel.take_error_reveal_request();
         let active_console_doc = workspace.active_doc().map(|doc| doc.id);
-        if active_console_doc != console_doc_id {
+        if reveal_error {
+            show_bottom_panel(
+                &mut work_area,
+                &mut bottom_panel,
+                &mut bottom_dock,
+                &mut bottom_visible,
+            );
+            bottom_panel.show_info_mode();
+        } else if active_console_doc != console_doc_id {
             if let Some(doc_id) = active_console_doc {
                 display_build_state(doc_id, &build_states, &mut bottom_panel);
             } else {
                 bottom_panel.clear_console();
             }
-            console_doc_id = active_console_doc;
+        }
+        console_doc_id = active_console_doc;
+
+        titlebar.set_run_busy(running_doc_id.is_some());
+        let output_label = match active_console_doc.and_then(|id| build_states.get(&id)) {
+            Some(BuildState::Running(_)) => "Вывод · запуск",
+            Some(BuildState::Finished(output)) if output.success => "Вывод · готово",
+            Some(_) => "Вывод · ошибка",
+            None => "Вывод",
+        };
+        if status_corner.console_btn.label() != output_label {
+            status_corner.console_btn.set_label(output_label);
         }
 
         refresh_workspace_ui(
             &workspace,
             &tabs_ui,
+            &mut tabs,
+            &style_config,
+            sidebar_visible,
+            bottom_visible,
             &mut wind,
             &mut titlebar,
             &mut status_row,
             &mut status_bar,
+            &mut status_corner,
             &mut sidebar,
             &mut bottom_panel,
             &mut last_symbol_state,
@@ -1280,7 +1622,7 @@ fn apply_styles_from_main(
     wind: &mut Window,
     titlebar: &mut CustomTitleBar,
     menubar: &mut MenuBar,
-    tabs: &mut Tabs,
+    tabs: &mut EditorTabsHost,
     sidebar: &mut CodeSidebar,
     bottom_panel: &mut BottomPanel,
     status_row: &mut Flex,
@@ -1299,6 +1641,7 @@ fn apply_styles_from_main(
         bottom_panel,
         status_row,
         status_bar,
+        status_corner: None,
         grip_color,
         live_cfg,
     };
@@ -1310,6 +1653,7 @@ fn apply_main_chrome_theme(cfg: &EditorStyleConfig, chrome_ui: &mut MainChromeWi
     let chrome = cfg.chrome_palette();
     let panel = Color::from_rgb(chrome.panel_bg.0, chrome.panel_bg.1, chrome.panel_bg.2);
     let text = Color::from_rgb(chrome.text_fg.0, chrome.text_fg.1, chrome.text_fg.2);
+    let muted = Color::from_rgb(chrome.muted_fg.0, chrome.muted_fg.1, chrome.muted_fg.2);
     let accent = Color::from_rgb(
         chrome.accent_rgb.0,
         chrome.accent_rgb.1,
@@ -1331,12 +1675,15 @@ fn apply_main_chrome_theme(cfg: &EditorStyleConfig, chrome_ui: &mut MainChromeWi
     chrome_ui.menubar.set_color(panel);
     chrome_ui.menubar.set_text_color(text);
     chrome_ui.menubar.set_selection_color(accent);
-    chrome_ui.tabs.set_color(strip);
-    chrome_ui.tabs.set_selection_color(editor_bg);
-    chrome_ui.tabs.set_label_color(text);
+    chrome_ui.tabs.bar.apply_theme(cfg);
+    chrome_ui.tabs.stack.set_color(editor_bg);
     chrome_ui.sidebar.apply_theme(cfg);
     chrome_ui.bottom_panel.apply_theme(cfg);
     chrome_ui.status_bar.set_label_color(text);
+    if let Some(corner) = chrome_ui.status_corner.as_deref_mut() {
+        corner.language_label.set_label_color(muted);
+        style_button(&mut corner.console_btn, cfg);
+    }
     *chrome_ui.grip_color.borrow_mut() = chrome.muted_fg;
     chrome_ui.status_row.redraw();
 }
@@ -1354,7 +1701,7 @@ fn apply_and_persist_styles(
     }
     style_dialog.sync_from_config(cfg);
     if let Err(error) = cfg.save_to_file(DEFAULT_CONFIG_FILENAME) {
-        report_error(chrome_ui.bottom_panel, &error);
+        chrome_ui.bottom_panel.report_error(&error);
     }
     app::redraw();
 }
@@ -1365,7 +1712,6 @@ fn process_buffer_change(
     workspace: &mut Workspace,
     tabs_ui: &mut [EditorTab],
     highlighter: &BackgroundHighlighter,
-    bottom_panel: &mut BottomPanel,
 ) {
     let Some(tab_index) = tabs_ui.iter().position(|tab| tab.doc_id == doc_id) else {
         return;
@@ -1373,8 +1719,6 @@ fn process_buffer_change(
     let current_text = tabs_ui[tab_index].buffer.text();
     let cursor = tabs_ui[tab_index].editor.insert_position();
     tabs_ui[tab_index].adjust_gutter_width();
-    tabs_ui[tab_index].clear_search_highlights();
-    bottom_panel.clear_stale_search_results();
 
     let Some(doc) = workspace.get_mut(doc_id) else {
         return;
@@ -1455,7 +1799,7 @@ fn apply_atomic_text_change(
 
     let old_text = doc.current_content.clone();
     let cursor_before = doc.cursor_pos;
-    let cursor_after = cursor_after.clamp(0, new_text.len() as i32);
+    let cursor_after = new_text.floor_char_boundary(cursor_after.max(0) as usize) as i32;
     doc.history.record(TextEditCommand::new(
         0,
         old_text,
@@ -1502,6 +1846,19 @@ fn toggle_breakpoint(
     }
 }
 
+fn invalidate_stale_search(
+    workspace: &Workspace,
+    tabs_ui: &mut [EditorTab],
+    bottom_panel: &mut BottomPanel,
+) {
+    let active = workspace.active_doc().map(|doc| (doc.id, doc.revision));
+    if let Some(doc_id) = bottom_panel.invalidate_search_context(active)
+        && let Some(tab) = tabs_ui.iter_mut().find(|tab| tab.doc_id == doc_id)
+    {
+        tab.clear_search_highlights();
+    }
+}
+
 fn execute_search(
     workspace: &Workspace,
     tabs_ui: &mut [EditorTab],
@@ -1511,6 +1868,7 @@ fn execute_search(
         return;
     };
     let query = bottom_panel.search_query();
+    bottom_panel.set_search_context(doc.id, doc.revision, query.clone());
     match find_all_matches(&doc.current_content, &query) {
         Ok(matches) => {
             if let Some(tab) = tabs_ui.iter_mut().find(|tab| tab.doc_id == doc.id) {
@@ -1614,7 +1972,7 @@ fn handle_replace_request(
 fn navigate_to_target(
     target: NavigationTarget,
     workspace: &mut Workspace,
-    tabs: &mut Tabs,
+    tabs: &mut EditorTabsHost,
     tabs_ui: &mut Vec<EditorTab>,
     style_cfg: &EditorStyleConfig,
     highlighter: &BackgroundHighlighter,
@@ -1667,7 +2025,7 @@ fn resolve_diagnostic_path(workspace: &Workspace, path: PathBuf) -> Option<PathB
 
 fn handle_file_open(
     workspace: &mut Workspace,
-    tabs: &mut Tabs,
+    tabs: &mut EditorTabsHost,
     tabs_ui: &mut Vec<EditorTab>,
     style_cfg: &EditorStyleConfig,
     highlighter: &BackgroundHighlighter,
@@ -1699,7 +2057,7 @@ fn handle_file_open(
 #[allow(clippy::too_many_arguments)]
 fn open_document_path(
     workspace: &mut Workspace,
-    tabs: &mut Tabs,
+    tabs: &mut EditorTabsHost,
     tabs_ui: &mut Vec<EditorTab>,
     style_cfg: &EditorStyleConfig,
     highlighter: &BackgroundHighlighter,
@@ -1727,10 +2085,14 @@ fn open_document_path(
             .map(|doc| (doc.tab_title(), doc.current_content.clone(), doc.revision))
             .ok_or_else(|| "Открытый документ не найден в Workspace".to_string())?;
         let is_large = text.len() > 64 * 1024;
+        for existing in tabs_ui.iter_mut() {
+            existing.container.hide();
+        }
         let area = tab_client_area(tabs);
-        tabs.begin();
-        let tab = EditorTab::new(doc_id, &title, &text, style_cfg, area, sender);
-        tabs.end();
+        tabs.stack.begin();
+        let mut tab = EditorTab::new(doc_id, &title, &text, style_cfg, area, sender);
+        tab.container.show();
+        tabs.stack.end();
         if is_large {
             highlighter.submit(HighlightRequest {
                 doc_id,
@@ -1738,19 +2100,21 @@ fn open_document_path(
                 text,
             });
         }
-        let _ = tabs.set_value(&tab.container);
         let _ = tab.editor.clone().take_focus();
         tabs_ui.push(tab);
+        tabs.bar.sync_from_workspace(workspace);
         tabs.redraw();
     } else {
+        workspace.set_active(doc_id);
         activate_tab_ui(tabs, tabs_ui, doc_id);
+        tabs.bar.sync_from_workspace(workspace);
     }
     Ok(doc_id)
 }
 
 fn save_doc_with_ui(
     workspace: &mut Workspace,
-    tabs: &mut Tabs,
+    tabs: &mut EditorTabsHost,
     tabs_ui: &mut [EditorTab],
     doc_id: usize,
     force_save_as: bool,
@@ -1785,22 +2149,20 @@ fn save_doc_with_ui(
         return Ok(false);
     }
 
-    workspace
-        .get_mut(doc_id)
-        .ok_or_else(|| "Документ для сохранения не найден".to_string())?
-        .save_as(&target_path)?;
+    workspace.save_doc_as(doc_id, &target_path)?;
     if let Some(title) = workspace.get(doc_id).map(|doc| doc.tab_title())
         && let Some(tab) = tabs_ui.iter_mut().find(|tab| tab.doc_id == doc_id)
     {
         tab.update_tab_label(&title);
     }
+    tabs.bar.sync_from_workspace(workspace);
     tabs.redraw();
     Ok(true)
 }
 
 fn confirm_close_doc(
     workspace: &mut Workspace,
-    tabs: &mut Tabs,
+    tabs: &mut EditorTabsHost,
     tabs_ui: &mut [EditorTab],
     style_cfg: &EditorStyleConfig,
     bottom_panel: &mut BottomPanel,
@@ -1818,7 +2180,8 @@ fn confirm_close_doc(
             Ok(true) => CloseDecision::Proceed,
             Ok(false) => CloseDecision::Cancel,
             Err(error) => {
-                report_error(bottom_panel, &error);
+                fltk::dialog::alert_default(&error);
+                bottom_panel.report_error(&error);
                 CloseDecision::Cancel
             }
         },
@@ -1829,22 +2192,28 @@ fn confirm_close_doc(
 
 fn remove_tab_by_id(
     workspace: &mut Workspace,
-    tabs: &mut Tabs,
+    tabs: &mut EditorTabsHost,
     tabs_ui: &mut Vec<EditorTab>,
     doc_id: usize,
 ) {
     if let Some(index) = tabs_ui.iter().position(|tab| tab.doc_id == doc_id) {
         let removed = tabs_ui.remove(index);
-        tabs.remove(&removed.container);
+        tabs.stack.remove(&removed.container);
     }
     workspace.close_doc(doc_id);
+    tabs.bar.sync_from_workspace(workspace);
 }
 
-fn activate_tab_ui(tabs: &mut Tabs, tabs_ui: &mut [EditorTab], doc_id: usize) {
-    if let Some(tab) = tabs_ui.iter_mut().find(|tab| tab.doc_id == doc_id) {
-        let _ = tabs.set_value(&tab.container);
-        let _ = tab.editor.take_focus();
+fn activate_tab_ui(tabs: &mut EditorTabsHost, tabs_ui: &mut [EditorTab], doc_id: usize) {
+    for tab in tabs_ui.iter_mut() {
+        if tab.doc_id == doc_id {
+            tab.container.show();
+            let _ = tab.editor.take_focus();
+        } else {
+            tab.container.hide();
+        }
     }
+    tabs.redraw();
 }
 
 fn active_tab_mut<'a>(
@@ -1855,18 +2224,18 @@ fn active_tab_mut<'a>(
     tabs_ui.iter_mut().find(|tab| tab.doc_id == doc_id)
 }
 
-fn tab_client_area(tabs: &Tabs) -> (i32, i32, i32, i32) {
+fn tab_client_area(tabs: &EditorTabsHost) -> (i32, i32, i32, i32) {
     (
-        tabs.x(),
-        tabs.y() + TAB_HEADER_HEIGHT,
-        tabs.w(),
-        (tabs.h() - TAB_HEADER_HEIGHT).max(10),
+        tabs.stack.x(),
+        tabs.stack.y(),
+        tabs.stack.w(),
+        tabs.stack.h().max(10),
     )
 }
 
 fn spawn_empty_tab(
     workspace: &mut Workspace,
-    tabs: &mut Tabs,
+    tabs: &mut EditorTabsHost,
     tabs_ui: &mut Vec<EditorTab>,
     style_cfg: &EditorStyleConfig,
     sender: app::Sender<AppMsg>,
@@ -1876,13 +2245,17 @@ fn spawn_empty_tab(
         .get(doc_id)
         .map(|doc| doc.tab_title())
         .unwrap_or_else(|| "Без имени 1".to_string());
+    for existing in tabs_ui.iter_mut() {
+        existing.container.hide();
+    }
     let area = tab_client_area(tabs);
-    tabs.begin();
-    let tab = EditorTab::new(doc_id, &title, "", style_cfg, area, sender);
-    tabs.end();
-    let _ = tabs.set_value(&tab.container);
+    tabs.stack.begin();
+    let mut tab = EditorTab::new(doc_id, &title, "", style_cfg, area, sender);
+    tab.container.show();
+    tabs.stack.end();
     let _ = tab.editor.clone().take_focus();
     tabs_ui.push(tab);
+    tabs.bar.sync_from_workspace(workspace);
     tabs.redraw();
 }
 
@@ -1890,69 +2263,118 @@ fn spawn_empty_tab(
 fn refresh_workspace_ui(
     workspace: &Workspace,
     tabs_ui: &[EditorTab],
+    tabs: &mut EditorTabsHost,
+    style_cfg: &EditorStyleConfig,
+    sidebar_visible: bool,
+    bottom_visible: bool,
     wind: &mut Window,
     titlebar: &mut CustomTitleBar,
     status_row: &mut Flex,
     status_bar: &mut Frame,
+    status_corner: &mut StatusCornerWidgets,
     sidebar: &mut CodeSidebar,
     bottom_panel: &mut BottomPanel,
     last_symbol_state: &mut Option<(usize, u64)>,
 ) {
+    tabs.bar.sync_from_workspace(workspace);
+    let output_visible = bottom_visible && bottom_panel.is_info_mode();
+    titlebar.set_layout_state(sidebar_visible, output_visible);
+
+    let chrome = style_cfg.chrome_palette();
+    let (r, g, b) = if output_visible {
+        chrome.neon_rgb
+    } else {
+        chrome.text_fg
+    };
+    status_corner.console_btn.set_label_color(fltk_rgb(r, g, b));
+    let (r, g, b) = chrome.muted_fg;
+    status_corner
+        .language_label
+        .set_label_color(fltk_rgb(r, g, b));
+
     let Some(doc) = workspace.active_doc() else {
+        status_row.redraw();
         return;
     };
     let title = doc.window_title();
     wind.set_label(&title);
-    titlebar.set_title(&title);
 
     let (line, column) = tabs_ui
         .iter()
         .find(|tab| tab.doc_id == doc.id)
         .map(EditorTab::cursor_line_col)
         .unwrap_or((1, 1));
-    status_bar.set_label(&format!(
-        "{}   |   Стр: {}, Стб: {}",
-        doc.status_bar_text(),
-        line,
-        column
-    ));
+    status_bar.set_label(&format!("Стр. {line} : {column}"));
+    status_bar.set_tooltip(&doc.status_bar_text());
+
+    let lang = SourceLanguage::from_path_and_text(doc.file_path.as_deref(), &doc.current_content);
+    status_corner.language_label.set_label(lang.status_label());
+    status_corner
+        .language_label
+        .set_tooltip(&format!("Размер шрифта: {} пт", style_cfg.font_size));
     status_row.redraw();
 
     let symbol_state = (doc.id, doc.revision);
-    if *last_symbol_state != Some(symbol_state) {
-        sidebar.update_symbols(extract_symbols(&doc.current_content));
+    if sidebar_visible && *last_symbol_state != Some(symbol_state) {
+        let (detected_lang, symbols) =
+            extract_symbols_for_document(doc.file_path.as_deref(), &doc.current_content);
+        sidebar.update_symbols_for_language(detected_lang, symbols);
         *last_symbol_state = Some(symbol_state);
     }
     bottom_panel.update_info(line, column, &doc.sorted_breakpoints());
 }
 
-fn set_sidebar_visible(center: &mut Flex, sidebar: &mut CodeSidebar, visible: bool) {
+fn set_sidebar_visible(
+    center: &mut Flex,
+    sidebar: &mut CodeSidebar,
+    splitter: &mut Widget,
+    width: i32,
+    visible: bool,
+) {
     if visible {
         sidebar.root.show();
-        center.fixed(&sidebar.root, SIDEBAR_WIDTH);
+        splitter.show();
+        center.fixed(&sidebar.root, width.max(155));
+        center.fixed(splitter, PANEL_SPLITTER_THICKNESS);
     } else {
         center.fixed(&sidebar.root, 0);
+        center.fixed(splitter, 0);
         sidebar.root.hide();
+        splitter.hide();
     }
     center.layout();
     center.redraw();
 }
 
-fn set_bottom_visible(work_area: &mut Flex, panel: &mut BottomPanel, visible: bool) {
+fn set_bottom_visible(
+    work_area: &mut Flex,
+    panel: &mut BottomPanel,
+    dock: &mut BottomDock,
+    visible: bool,
+) {
     if visible {
+        dock.splitter.show();
         panel.root.show();
-        work_area.fixed(&panel.root, BOTTOM_PANEL_HEIGHT);
+        work_area.fixed(&dock.splitter, PANEL_SPLITTER_THICKNESS);
+        work_area.fixed(&panel.root, dock.height.get().max(105));
     } else {
+        work_area.fixed(&dock.splitter, 0);
         work_area.fixed(&panel.root, 0);
+        dock.splitter.hide();
         panel.root.hide();
     }
     work_area.layout();
     work_area.redraw();
 }
 
-fn show_bottom_panel(work_area: &mut Flex, panel: &mut BottomPanel, visible: &mut bool) {
+fn show_bottom_panel(
+    work_area: &mut Flex,
+    panel: &mut BottomPanel,
+    dock: &mut BottomDock,
+    visible: &mut bool,
+) {
     *visible = true;
-    set_bottom_visible(work_area, panel, true);
+    set_bottom_visible(work_area, panel, dock, true);
 }
 
 fn display_build_state(
@@ -1978,11 +2400,6 @@ fn display_build_state(
             bottom_panel.append_log("Для этой вкладки сборка ещё не запускалась.", None);
         }
     }
-}
-
-fn report_error(bottom_panel: &mut BottomPanel, error: &str) {
-    bottom_panel.show_info_mode();
-    bottom_panel.append_log(&format!("ОШИБКА: {}", error), None);
 }
 
 fn apply_preset_preserving_ux(cfg: &mut EditorStyleConfig, preset: ThemePreset) {
@@ -2020,4 +2437,32 @@ fn read_json_theme_file_dialog() -> Result<Option<(String, PathBuf)>, String> {
     let content = std::fs::read_to_string(&path)
         .map_err(|e| format!("Не удалось прочитать «{}»: {}", path.display(), e))?;
     Ok(Some((content, path)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_or_invalid_layout_starts_with_editor_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LAYOUT_CONFIG_FILENAME);
+        assert!(!EditorLayout::load(&path).sidebar_visible);
+        fs::write(&path, "invalid JSON").unwrap();
+        assert_eq!(EditorLayout::load(&path), EditorLayout::default());
+    }
+
+    #[test]
+    fn layout_remembers_sidebar_visibility_and_width() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LAYOUT_CONFIG_FILENAME);
+        let original = EditorLayout {
+            sidebar_visible: true,
+            sidebar_width: 285,
+        };
+        original.save(&path).unwrap();
+        assert_eq!(EditorLayout::load(&path), original);
+        assert_eq!(clamp_sidebar_width(900, 720), 400);
+        assert_eq!(clamp_sidebar_width(-10, 720), MIN_SIDEBAR_WIDTH);
+    }
 }

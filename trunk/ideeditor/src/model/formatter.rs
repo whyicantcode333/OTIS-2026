@@ -33,31 +33,27 @@ pub fn format_rust_code(input: &str) -> String {
 
     for raw_line in input.split('\n') {
         let raw_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let line = raw_line.trim_end_matches(char::is_whitespace);
-
-        if line.is_empty() {
-            formatted.push(String::new());
-            continue;
-        }
-
         let starts_inside_multiline = state.is_multiline_context();
         let leading_closes = if starts_inside_multiline {
             0
         } else {
-            count_leading_closing_braces(line)
+            count_leading_closing_braces(raw_line)
         };
         let line_depth = depth.saturating_sub(leading_closes);
+        scan_line_for_braces(raw_line, &mut state, &mut depth);
 
-        if starts_inside_multiline {
-            // Внутреннее оформление многострочной строки/комментария является частью данных:
-            // сохраняем его, убирая только пробелы справа.
+        // Если строковый литерал не закрыт к концу строки, хвостовые пробелы — его данные.
+        let line = if state.string_mode.is_some() {
+            raw_line
+        } else {
+            raw_line.trim_end_matches([' ', '\t'])
+        };
+        if starts_inside_multiline || line.is_empty() {
             formatted.push(line.to_string());
         } else {
-            let content = line.trim_start_matches(char::is_whitespace);
+            let content = line.trim_start_matches([' ', '\t']);
             formatted.push(format!("{}{}", "    ".repeat(line_depth), content));
         }
-
-        scan_line_for_braces(line, &mut state, &mut depth);
     }
 
     formatted.join(line_ending)
@@ -204,6 +200,117 @@ fn scan_char_literal(text: &str, byte_idx: usize) -> Option<usize> {
     }
 }
 
+/// Бережно нормализует код Python (отступы несут синтаксический смысл):
+/// заменяет ведущие табуляции на 4 пробела, схлопывает лишние пустые строки по PEP 8,
+/// очищает хвостовые пробелы вне многострочных литералов `"""..."""` / `'''...'''`
+/// и полностью сохраняет содержимое многострочных строк нетронутым.
+pub fn format_python_code(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let line_ending = if input.contains("\r\n") { "\r\n" } else { "\n" };
+    let trailing_newline = input.ends_with('\n');
+    let raw_lines: Vec<&str> = input.split('\n').collect();
+    let slice_len = if trailing_newline && raw_lines.last().copied() == Some("") {
+        raw_lines.len().saturating_sub(1)
+    } else {
+        raw_lines.len()
+    };
+
+    let mut lines: Vec<String> = Vec::with_capacity(slice_len);
+    let mut quote = None;
+    let mut consecutive_blank = 0usize;
+
+    for &raw in &raw_lines[..slice_len] {
+        let raw_line = raw.strip_suffix('\r').unwrap_or(raw);
+        let starts_inside_string = quote.is_some();
+        update_python_quote_state(raw_line, &mut quote);
+        let trimmed_end = if quote.is_some() {
+            raw_line
+        } else {
+            raw_line.trim_end_matches([' ', '\t'])
+        };
+        if starts_inside_string {
+            lines.push(trimmed_end.to_string());
+            consecutive_blank = 0;
+            continue;
+        }
+        if trimmed_end.is_empty() {
+            consecutive_blank += 1;
+            if consecutive_blank <= 2 {
+                lines.push(String::new());
+            }
+            continue;
+        }
+        consecutive_blank = 0;
+
+        let mut normalized = String::new();
+        let mut body_idx = 0usize;
+        for (idx, ch) in trimmed_end.char_indices() {
+            match ch {
+                ' ' => {
+                    normalized.push(' ');
+                    body_idx = idx + 1;
+                }
+                '\t' => {
+                    normalized.push_str("    ");
+                    body_idx = idx + 1;
+                }
+                _ => break,
+            }
+        }
+        normalized.push_str(&trimmed_end[body_idx..]);
+        lines.push(normalized);
+    }
+
+    let mut out = lines.join(line_ending);
+    if trailing_newline {
+        out.push_str(line_ending);
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+struct PythonQuote {
+    delimiter: u8,
+    triple: bool,
+}
+
+fn update_python_quote_state(line: &str, quote: &mut Option<PythonQuote>) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if let Some(open) = *quote {
+            if byte == b'\\' {
+                if i + 1 == bytes.len() {
+                    return; // Обратная косая черта продолжает литерал на следующей строке.
+                }
+                i += 2;
+                continue;
+            }
+            if byte == open.delimiter
+                && (!open.triple || bytes[i..].starts_with(&[byte; 3]))
+            {
+                *quote = None;
+                i += if open.triple { 3 } else { 1 };
+                continue;
+            }
+        } else if byte == b'#' {
+            break;
+        } else if matches!(byte, b'"' | b'\'') {
+            let triple = bytes[i..].starts_with(&[byte; 3]);
+            *quote = Some(PythonQuote { delimiter: byte, triple });
+            i += if triple { 3 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    if quote.is_some_and(|open| !open.triple) {
+        *quote = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,10 +346,35 @@ mod tests {
     }
 
     #[test]
+    fn python_preserves_tabs_inside_a_backslash_continued_string() {
+        let input = "if True:  \n\tvalue = \"left\\\n\tright\"  \n\tprint(value)  \n";
+        let expected = "if True:\n    value = \"left\\\n\tright\"\n    print(value)\n";
+        assert_eq!(format_python_code(input), expected);
+    }
+
+    #[test]
+    fn preserves_trailing_spaces_inside_multiline_strings() {
+        for (opening, closing) in [("r#\"", "\"#"), ("\"", "\"")] {
+            let input = format!("fn main() {{\nlet text = {opening}first  \n  \nsecond\t \nlast{closing};  \n}}\n");
+            let expected = format!("fn main() {{\n    let text = {opening}first  \n  \nsecond\t \nlast{closing};\n}}\n");
+            assert_eq!(format_rust_code(&input), expected);
+        }
+    }
+
+    #[test]
     fn keeps_crlf_line_endings() {
         let source = "fn f() {\r\nlet x = '{';  \r\n}\r\n";
         let formatted = format_rust_code(source);
         assert_eq!(formatted, "fn f() {\r\n    let x = '{';\r\n}\r\n");
         assert!(!formatted.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn formats_python_tabs_trailing_spaces_and_preserves_docstrings() {
+        let source = "class Solver:   \n\tdef run(self):  \n\t\t\"\"\"Doc\n\tkeep_raw_tab\n\t\t\"\"\"   \n\t\treturn 42   \n\n\n\ndef helper():\n\tpass  \n";
+        let formatted = format_python_code(source);
+        assert!(formatted.starts_with("class Solver:\n    def run(self):\n"));
+        assert!(formatted.contains("\tkeep_raw_tab\n"));
+        assert!(formatted.contains("        return 42\n\n\ndef helper():\n    pass\n"));
     }
 }

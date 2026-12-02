@@ -118,7 +118,7 @@ pub fn is_supported_source(path: &Path) -> bool {
             .and_then(|ext| ext.to_str())
             .map(str::to_ascii_lowercase)
             .as_deref(),
-        Some("rs" | "py" | "c" | "cc" | "cpp" | "cxx")
+        Some("rs" | "py" | "pyw" | "c" | "cc" | "cpp" | "cxx")
     ) || path
         .file_name()
         .and_then(|name| name.to_str())
@@ -128,6 +128,9 @@ pub fn is_supported_source(path: &Path) -> bool {
 /// Синхронное ядро запуска. Вызывается фоновым worker-потоком и отдельно
 /// тестируется без какой-либо зависимости от FLTK.
 pub fn run_source_file(path: &Path) -> Result<RunOutput, String> {
+    let absolute = std::path::absolute(path)
+        .map_err(|err| format!("Не удалось определить путь к «{}»: {}", path.display(), err))?;
+    let path = absolute.as_path();
     if !path.exists() {
         return Err(format!("Файл «{}» не существует", path.display()));
     }
@@ -161,7 +164,7 @@ pub fn run_source_file(path: &Path) -> Result<RunOutput, String> {
             run_compiled_source(path, "g++", &["-std=c++17"], &["-Wall", "-Wextra"])
         }
         "c" => run_compiled_source(path, "gcc", &["-std=c17"], &["-Wall", "-Wextra"]),
-        "py" => run_python(path),
+        "py" | "pyw" => run_python(path),
         _ => Err(format!(
             "Формат .{} не поддерживается встроенным запуском",
             extension
@@ -249,7 +252,11 @@ fn run_compiled_source(
         return Ok(combine_stages(vec![("Компиляция", compile_result)]));
     }
 
-    let run_result = capture_command(Command::new(&executable), RUN_TIMEOUT);
+    let mut run = Command::new(&executable);
+    if let Some(source_dir) = source.parent() {
+        run.current_dir(source_dir);
+    }
+    let run_result = capture_command(run, RUN_TIMEOUT);
     let _ = fs::remove_file(&executable);
     let run_result = run_result?;
     Ok(combine_stages(vec![
@@ -274,6 +281,9 @@ fn run_python(path: &Path) -> Result<RunOutput, String> {
             .arg(path)
             .env("PYTHONUTF8", "1")
             .env("PYTHONIOENCODING", "utf-8");
+        if let Some(source_dir) = path.parent() {
+            command.current_dir(source_dir);
+        }
         match capture_command(command, RUN_TIMEOUT) {
             Ok(result) => return Ok(combine_stages(vec![("Запуск Python", result)])),
             Err(err) => last_error = Some(err),
@@ -564,6 +574,7 @@ mod tests {
     fn supported_extensions_are_detected_case_insensitively() {
         assert!(is_supported_source(Path::new("main.RS")));
         assert!(is_supported_source(Path::new("script.py")));
+        assert!(is_supported_source(Path::new("script.PYW")));
         assert!(is_supported_source(Path::new("Cargo.toml")));
         assert!(!is_supported_source(Path::new("notes.md")));
     }
@@ -585,8 +596,13 @@ mod tests {
         }
 
         let temp = tempfile::tempdir().unwrap();
-        let script = temp.path().join("unicode_output.py");
-        fs::write(&script, "print('Python успешно запущен')\n").unwrap();
+        let script = temp.path().join("unicode_output.pyw");
+        fs::write(temp.path().join("message.txt"), "Python успешно запущен").unwrap();
+        fs::write(
+            &script,
+            "from pathlib import Path\nprint(Path('message.txt').read_text(encoding='utf-8'))\n",
+        )
+        .unwrap();
         let output = run_source_file(&script).unwrap();
 
         assert!(output.success);

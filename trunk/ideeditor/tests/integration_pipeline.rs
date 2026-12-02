@@ -1,7 +1,10 @@
 use ideeditor::model::{
-    analyzer::{SearchQuery, find_all_matches, replace_all},
+    analyzer::{
+        SearchQuery, SourceLanguage, SymbolKind, extract_symbols_for_document, find_all_matches,
+        replace_all,
+    },
     document::{Document, Workspace},
-    formatter::format_rust_code,
+    formatter::{format_python_code, format_rust_code},
     history::TextEditCommand,
 };
 use std::fs;
@@ -102,4 +105,118 @@ fn workspace_reuses_open_tab_and_keeps_each_document_state_isolated() {
         vec![1]
     );
     assert!(workspace.get(second_id).unwrap().is_dirty);
+}
+
+#[test]
+fn workspace_reuses_path_aliases_and_keeps_other_open_files_safe_when_saving() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("example.rs");
+    let sub = temp.path().join("sub");
+    fs::write(&path, "fn original() {}\n").unwrap();
+    fs::create_dir(&sub).unwrap();
+    let alias = sub.join("..").join("example.rs");
+
+    let mut workspace = Workspace::new();
+    let (id, _) = workspace.open_doc(&path).unwrap();
+    assert_eq!(workspace.open_doc(&alias), Ok((id, false)));
+    let other_id = workspace.create_empty_doc();
+    let other = workspace.get_mut(other_id).unwrap();
+    other.update_text("fn other() {}\n".into());
+    assert!(workspace.save_doc_as(other_id, &alias).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "fn original() {}\n");
+    assert!(workspace.get(other_id).unwrap().is_dirty);
+    assert!(workspace.get(other_id).unwrap().file_path.is_none());
+    assert!(workspace.save_doc_as(id, &alias).is_ok());
+}
+
+#[test]
+fn multilanguage_outline_and_python_formatting_pipeline_works_across_c_cpp_and_python() {
+    let temp = tempdir().expect("Временный каталог должен создаваться");
+    let c_path = temp.path().join("kernel.c");
+    let cpp_path = temp.path().join("renderer.cpp");
+    let py_path = temp.path().join("pipeline.py");
+
+    fs::write(
+        &c_path,
+        "#define BUF_SIZE 256\ntypedef unsigned int u32;\nstruct Packet { int len; };\nint process_packet(struct Packet *p) {\n    return p->len;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        &cpp_path,
+        "namespace gfx {\nclass Mesh {\npublic:\n    void upload(int vbo) {}\n};\n}\nint main() { return 0; }\n",
+    )
+    .unwrap();
+    fs::write(
+        &py_path,
+        "LEARNING_RATE = 0.001  \nclass Trainer:   \n\tdef fit(self, epochs):   \n\t\treturn epochs\n",
+    )
+    .unwrap();
+
+    let mut ws = Workspace::new();
+    let (c_id, _) = ws.open_doc(&c_path).unwrap();
+    let (cpp_id, _) = ws.open_doc(&cpp_path).unwrap();
+    let (py_id, _) = ws.open_doc(&py_path).unwrap();
+
+    let c_doc = ws.get(c_id).unwrap();
+    let (c_lang, c_syms) =
+        extract_symbols_for_document(c_doc.file_path.as_deref(), &c_doc.current_content);
+    assert_eq!(c_lang, SourceLanguage::C);
+    assert!(
+        c_syms
+            .iter()
+            .any(|s| s.kind == SymbolKind::Macro && s.name == "BUF_SIZE")
+    );
+    assert!(
+        c_syms
+            .iter()
+            .any(|s| s.kind == SymbolKind::Struct && s.name == "Packet")
+    );
+    assert!(
+        c_syms
+            .iter()
+            .any(|s| s.kind == SymbolKind::Function && s.name == "process_packet")
+    );
+
+    let cpp_doc = ws.get(cpp_id).unwrap();
+    let (cpp_lang, cpp_syms) =
+        extract_symbols_for_document(cpp_doc.file_path.as_deref(), &cpp_doc.current_content);
+    assert_eq!(cpp_lang, SourceLanguage::Cpp);
+    assert!(
+        cpp_syms
+            .iter()
+            .any(|s| s.kind == SymbolKind::Namespace && s.name == "gfx")
+    );
+    assert!(
+        cpp_syms
+            .iter()
+            .any(|s| s.kind == SymbolKind::Class && s.name == "Mesh")
+    );
+    assert!(
+        cpp_syms
+            .iter()
+            .any(|s| s.kind == SymbolKind::Method && s.name == "Mesh::upload")
+    );
+
+    let py_doc = ws.get_mut(py_id).unwrap();
+    let (py_lang, py_syms) =
+        extract_symbols_for_document(py_doc.file_path.as_deref(), &py_doc.current_content);
+    assert_eq!(py_lang, SourceLanguage::Python);
+    assert!(
+        py_syms
+            .iter()
+            .any(|s| s.kind == SymbolKind::Constant && s.name == "LEARNING_RATE")
+    );
+    assert!(
+        py_syms
+            .iter()
+            .any(|s| s.kind == SymbolKind::Class && s.name == "Trainer")
+    );
+    assert!(
+        py_syms
+            .iter()
+            .any(|s| s.kind == SymbolKind::Method && s.name == "Trainer.fit")
+    );
+
+    let formatted = format_python_code(&py_doc.current_content);
+    assert!(formatted.contains("    def fit(self, epochs):\n        return epochs\n"));
 }

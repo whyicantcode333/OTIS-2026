@@ -61,6 +61,12 @@ impl Document {
                 err
             )
         })?;
+        if content.contains('\0') {
+            return Err(format!(
+                "Файл «{}» содержит нулевые байты и не может быть открыт как текст.",
+                path_buf.display()
+            ));
+        }
 
         Ok(Self {
             id,
@@ -85,6 +91,9 @@ impl Document {
 
     /// Обновляет текст документа, увеличивает номер ревизии и пересчитывает флаг `is_dirty`.
     pub fn update_text(&mut self, new_text: String) {
+        if !self.breakpoints.is_empty() && self.current_content != new_text {
+            move_breakpoints(&mut self.breakpoints, &self.current_content, &new_text);
+        }
         self.revision = self.revision.wrapping_add(1);
         self.is_dirty = new_text != self.saved_content;
         self.current_content = new_text;
@@ -202,6 +211,48 @@ impl Document {
     }
 }
 
+/// Переносит маркеры в сохранившемся тексте до и после изменённого диапазона.
+fn move_breakpoints(breakpoints: &mut HashSet<usize>, old: &str, new: &str) {
+    let prefix = old
+        .bytes()
+        .zip(new.bytes())
+        .take_while(|(old, new)| old == new)
+        .count();
+    let suffix = old.as_bytes()[prefix..]
+        .iter()
+        .rev()
+        .zip(new.as_bytes()[prefix..].iter().rev())
+        .take_while(|(old, new)| old == new)
+        .count();
+    // Считаем только ASCII-переводы строк, поэтому границы срезов могут быть внутри UTF-8.
+    let line_breaks = |bytes: &[u8]| bytes.iter().filter(|&&byte| byte == b'\n').count();
+    let old_breaks = line_breaks(&old.as_bytes()[prefix..old.len() - suffix]);
+    let new_breaks = line_breaks(&new.as_bytes()[prefix..new.len() - suffix]);
+    if old_breaks == new_breaks {
+        return;
+    }
+    let start_line = line_breaks(&old.as_bytes()[..prefix]) + 1;
+    let end_line = start_line + old_breaks;
+    let starts_in_line = old.as_bytes()[..prefix]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte != b'\n')
+        .any(|byte| !byte.is_ascii_whitespace());
+    *breakpoints = breakpoints
+        .iter()
+        .copied()
+        .filter_map(|line| {
+            if line < start_line || (line == start_line && starts_in_line) {
+                Some(line)
+            } else if line >= end_line {
+                Some(line - old_breaks + new_breaks)
+            } else {
+                None
+            }
+        })
+        .collect();
+}
+
 /// Менеджер всех открытых документов (модель многовкладочного редактора).
 #[derive(Debug, Default)]
 pub struct Workspace {
@@ -246,12 +297,8 @@ impl Workspace {
     pub fn open_doc(&mut self, path: impl AsRef<Path>) -> Result<(usize, bool), String> {
         let target_path = path.as_ref();
 
-        // Если этот файл уже открыт в одной из вкладок — просто активируем её
-        if let Some(existing) = self
-            .documents
-            .iter()
-            .find(|d| d.file_path.as_deref() == Some(target_path))
-        {
+        // Один файл может быть открыт через разные пути (например, через `..` или ссылку).
+        if let Some(existing) = self.find_by_path(target_path, None) {
             let id = existing.id;
             self.active_doc_id = Some(id);
             return Ok((id, false));
@@ -263,6 +310,37 @@ impl Workspace {
         self.documents.push(doc);
         self.active_doc_id = Some(id);
         Ok((id, true))
+    }
+
+    /// Не позволяет одному документу перезаписать файл, открытый в другой вкладке.
+    pub fn save_doc_as(&mut self, id: usize, path: impl AsRef<Path>) -> Result<(), String> {
+        let path = path.as_ref();
+        if let Some(existing) = self.find_by_path(path, Some(id)) {
+            return Err(format!(
+                "Файл «{}» уже открыт во вкладке «{}». Закройте её или выберите другое имя.",
+                path.display(),
+                existing.display_name(),
+            ));
+        }
+        self.get_mut(id)
+            .ok_or_else(|| "Документ для сохранения не найден".to_string())?
+            .save_as(path)
+    }
+
+    fn find_by_path(&self, path: &Path, except_id: Option<usize>) -> Option<&Document> {
+        let mut candidates = self
+            .documents
+            .iter()
+            .filter(|doc| Some(doc.id) != except_id)
+            .filter_map(|doc| doc.file_path.as_deref().map(|candidate| (doc, candidate)));
+        let canonical = fs::canonicalize(path).ok();
+        candidates.find_map(|(doc, candidate)| {
+            (candidate == path
+                || canonical.as_ref().is_some_and(|target| {
+                    fs::canonicalize(candidate).is_ok_and(|resolved| resolved == *target)
+                }))
+            .then_some(doc)
+        })
     }
 
     /// Возвращает ссылку для чтения на документ по `id`.
@@ -380,6 +458,34 @@ mod tests {
     fn opening_nonexistent_file_returns_err_instead_of_panic() {
         let result = Document::open_from_path(1, "nonexistent_dir_12345/missing.rs");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_nul_bytes_in_otherwise_valid_utf8_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("nul.txt");
+        let content = b"before\0after";
+        fs::write(&path, content).unwrap();
+        let mut workspace = Workspace::new();
+        assert!(workspace.open_doc(&path).is_err());
+        assert!(workspace.documents().is_empty());
+        assert_eq!(fs::read(path).unwrap(), content);
+    }
+
+    #[test]
+    fn breakpoints_follow_lines_after_insertion_deletion_and_undo() {
+        let mut doc = Document::new_empty(1, 1);
+        let original = "fn main() {\n    print();\n    finish();\n}\n";
+        let inserted = "fn main() {\n    // ввод\n    print();\n    finish();\n}\n";
+        doc.update_text(original.into());
+        doc.toggle_breakpoint(2);
+        doc.toggle_breakpoint(3);
+        doc.update_text(inserted.into());
+        assert_eq!(doc.sorted_breakpoints(), vec![3, 4]);
+        doc.update_text(original.into());
+        assert_eq!(doc.sorted_breakpoints(), vec![2, 3]);
+        doc.update_text("fn main() {\n    finish();\n}\n".into());
+        assert_eq!(doc.sorted_breakpoints(), vec![2]);
     }
 
     #[test]

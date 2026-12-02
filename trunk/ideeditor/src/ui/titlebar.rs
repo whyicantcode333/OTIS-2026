@@ -1,17 +1,29 @@
 use crate::{
     model::style_config::{EditorStyleConfig, UiSkin, WindowControlsStyle},
-    ui::theme::draw_glass_bar_background,
+    ui::{
+        editor_tab::AppMsg,
+        theme::{
+            ControlPixel, draw_glass_bar_background, fltk_rgb, style_button,
+            with_transparent_controls,
+        },
+    },
 };
 use fltk::{
-    app, draw,
-    enums::{Align, ColorDepth, Cursor, Event, Font, FrameType},
+    app::{self, MouseButton},
+    button::Button,
+    draw,
+    enums::{Align, Color, ColorDepth, Cursor, Event, Font, FrameType},
     group::{Flex, FlexType},
     image::RgbImage,
     prelude::*,
     widget::Widget,
     window::Window,
 };
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 
 pub const TITLEBAR_HEIGHT: i32 = 38;
 pub type GripColor = Rc<RefCell<(u8, u8, u8)>>;
@@ -21,12 +33,9 @@ struct DotsCacheKey {
     phys_w: i32,
     phys_h: i32,
     panel_rgb: (u8, u8, u8),
-    border_rgb: (u8, u8, u8),
-    neon_rgb: (u8, u8, u8),
     text_rgb: (u8, u8, u8),
     muted_rgb: (u8, u8, u8),
     is_dark: bool,
-    ui_skin: UiSkin,
     controls_style: WindowControlsStyle,
     hovered_dot: Option<usize>,
     pressed_dot: Option<usize>,
@@ -47,6 +56,10 @@ struct HeaderThemeState {
     pressed_dot: Option<usize>,
     watch_active: bool,
     dots_cache: HashMap<DotsCacheKey, RgbImage>,
+    sidebar_open: bool,
+    bottom_open: bool,
+    hovered_right_icon: Option<usize>,
+    pressed_right_icon: Option<usize>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -62,6 +75,8 @@ pub struct CustomTitleBar {
     pub bar: Flex,
     dots_widget: Widget,
     drag_widget: Widget,
+    run_button: Option<Button>,
+    right_icons: Option<Widget>,
     state: Rc<RefCell<HeaderThemeState>>,
 }
 
@@ -73,6 +88,54 @@ impl CustomTitleBar {
         initial_title: &str,
         cfg: &EditorStyleConfig,
         allow_maximize: bool,
+        on_close: C,
+        build_extra_left: F,
+    ) -> Self
+    where
+        F: FnOnce(&mut Flex),
+        C: FnMut() + 'static,
+    {
+        Self::build_internal(
+            win,
+            initial_title,
+            cfg,
+            allow_maximize,
+            None,
+            on_close,
+            build_extra_left,
+        )
+    }
+
+    /// Создаёт главную шапку IDE с адаптивной областью перетаскивания (без обрезающегося имени файла)
+    /// и кнопками управления раскладкой панелей в правом верхнем углу в стиле VS Code (`◧`, `⬓`, `⚙`).
+    pub fn new_ide_header<F, C>(
+        win: &Window,
+        cfg: &EditorStyleConfig,
+        sender: app::Sender<AppMsg>,
+        on_close: C,
+        build_extra_left: F,
+    ) -> Self
+    where
+        F: FnOnce(&mut Flex),
+        C: FnMut() + 'static,
+    {
+        Self::build_internal(
+            win,
+            "IDE Editor",
+            cfg,
+            true,
+            Some(sender),
+            on_close,
+            build_extra_left,
+        )
+    }
+
+    fn build_internal<F, C>(
+        win: &Window,
+        initial_title: &str,
+        cfg: &EditorStyleConfig,
+        allow_maximize: bool,
+        ide_sender: Option<app::Sender<AppMsg>>,
         mut on_close: C,
         build_extra_left: F,
     ) -> Self
@@ -95,6 +158,10 @@ impl CustomTitleBar {
             pressed_dot: None,
             watch_active: false,
             dots_cache: HashMap::new(),
+            sidebar_open: true,
+            bottom_open: true,
+            hovered_right_icon: None,
+            pressed_right_icon: None,
         }));
 
         let mut bar = Flex::default().with_type(FlexType::Row);
@@ -111,6 +178,28 @@ impl CustomTitleBar {
 
         // 3. Растягиваемая центральная зона заголовка (перетаскивание окна + двойной клик)
         let mut drag_widget = Widget::default();
+
+        let run_button = ide_sender.map(|sender| {
+            let mut slot = Flex::default().with_type(FlexType::Column);
+            slot.set_margins(0, 5, 0, 5);
+            let mut button = Button::default().with_label("▶ Запуск  F9");
+            button.set_label_font(Font::HelveticaBold);
+            button.set_label_size(13);
+            button.set_tooltip("Сохранить и запустить текущий файл (F9)");
+            button.emit(sender, AppMsg::RunCurrent);
+            slot.end();
+            bar.fixed(&slot, 122);
+            button
+        });
+
+        // 4. Правые кнопки быстрой раскладки панелей (как в правом верхнем углу VS Code)
+        let right_icons = if ide_sender.is_some() {
+            let w = Widget::default();
+            bar.fixed(&w, 94);
+            Some(w)
+        } else {
+            None
+        };
 
         bar.end();
 
@@ -133,10 +222,17 @@ impl CustomTitleBar {
                     ui_skin,
                     true,
                 );
-                for idx in 0..b.children() {
-                    if let Some(mut child) = b.child(idx) {
-                        b.draw_child(&mut child);
-                    }
+                if b.w() > 0 && b.h() > 1 {
+                    // The bottom separator belongs to the bar, not its children.
+                    draw::push_clip(b.x(), b.y(), b.w(), b.h() - 1);
+                    with_transparent_controls(|| {
+                        for idx in 0..b.children() {
+                            if let Some(mut child) = b.child(idx) {
+                                b.draw_child(&mut child);
+                            }
+                        }
+                    });
+                    draw::pop_clip();
                 }
             });
         }
@@ -159,12 +255,9 @@ impl CustomTitleBar {
                     phys_w,
                     phys_h,
                     panel_rgb: s.panel_rgb,
-                    border_rgb: s.border_rgb,
-                    neon_rgb: s.neon_rgb,
                     text_rgb: s.text_rgb,
                     muted_rgb: s.muted_rgb,
                     is_dark: s.is_dark,
-                    ui_skin: s.ui_skin,
                     controls_style: s.controls_style,
                     hovered_dot: s.hovered_dot,
                     pressed_dot: s.pressed_dot,
@@ -340,20 +433,56 @@ impl CustomTitleBar {
             });
         }
 
-        // Отрисовка заголовка строго по оптическому центру шапки окна
+        // Отрисовка центральной области шапки:
+        // - в главном окне IDE вместо длинного обрезающегося имени файла рисуется лаконичная
+        //   капсула рабочего пространства (и автоматически скрывается на узком окне);
+        // - во вспомогательных диалогах выводится заголовок диалога строго внутри свободной зоны.
+        let is_ide_main = ide_sender.is_some();
         {
             let st = Rc::clone(&state);
             drag_widget.draw(move |w| {
                 let s = st.borrow();
-                draw::set_font(Font::Helvetica, 13);
-                draw::set_draw_rgb_color(s.text_rgb.0, s.text_rgb.1, s.text_rgb.2);
-                draw::push_clip(w.x() + 6, w.y(), (w.w() - 12).max(1), w.h());
-                if let Some(p) = w.parent() {
-                    draw::draw_text2(&s.title, p.x(), w.y(), p.w(), w.h(), Align::Center);
-                } else {
-                    draw::draw_text2(&s.title, w.x(), w.y(), w.w(), w.h(), Align::Center);
+                if is_ide_main {
+                    // Показываем компактный бейдж только когда в зоне перетаскивания достаточно места
+                    let badge_text = "ideeditor";
+                    draw::set_font(Font::HelveticaBold, 11);
+                    let (tw, _) = draw::measure(badge_text, false);
+                    let pill_w = (tw + 28).max(96);
+                    let pill_h = 22;
+                    if w.w() >= pill_w + 36 {
+                        let parent_cx = w
+                            .parent()
+                            .map(|p| p.x() + p.w() / 2)
+                            .unwrap_or_else(|| w.x() + w.w() / 2);
+                        let px = (parent_cx - pill_w / 2)
+                            .max(w.x() + 8)
+                            .min(w.x() + w.w() - pill_w - 8);
+                        let py = w.y() + (w.h() - pill_h) / 2;
+
+                        let pill_bg = (
+                            ((s.panel_rgb.0 as u16 * 3 + s.border_rgb.0 as u16) / 4) as u8,
+                            ((s.panel_rgb.1 as u16 * 3 + s.border_rgb.1 as u16) / 4) as u8,
+                            ((s.panel_rgb.2 as u16 * 3 + s.border_rgb.2 as u16) / 4) as u8,
+                        );
+                        draw::set_draw_color(fltk_rgb(pill_bg.0, pill_bg.1, pill_bg.2));
+                        draw::draw_rounded_rectf(px, py, pill_w, pill_h, 6);
+                        draw::set_draw_color(fltk_rgb(
+                            s.border_rgb.0,
+                            s.border_rgb.1,
+                            s.border_rgb.2,
+                        ));
+                        draw::draw_rounded_rect(px, py, pill_w, pill_h, 6);
+
+                        draw::set_draw_color(fltk_rgb(s.muted_rgb.0, s.muted_rgb.1, s.muted_rgb.2));
+                        draw::draw_text2(badge_text, px, py, pill_w, pill_h, Align::Center);
+                    }
+                } else if w.w() >= 48 {
+                    draw::set_font(Font::Helvetica, 13);
+                    draw::set_draw_color(fltk_rgb(s.text_rgb.0, s.text_rgb.1, s.text_rgb.2));
+                    draw::push_clip(w.x() + 6, w.y(), (w.w() - 12).max(1), w.h());
+                    draw::draw_text2(&s.title, w.x() + 6, w.y(), w.w() - 12, w.h(), Align::Center);
+                    draw::pop_clip();
                 }
-                draw::pop_clip();
             });
         }
 
@@ -428,18 +557,156 @@ impl CustomTitleBar {
             });
         }
 
+        let mut right_icons = right_icons;
+        if let (Some(icons_w), Some(sender)) = (&mut right_icons, ide_sender) {
+            let st_draw = Rc::clone(&state);
+            icons_w.draw(move |w| {
+                let s = st_draw.borrow();
+                draw_ide_layout_icons(w.x(), w.y(), w.w(), w.h(), &s);
+            });
+
+            let st_ev = Rc::clone(&state);
+            let mut win_cursor = win.clone();
+            icons_w.handle(move |w, ev| match ev {
+                Event::Push | Event::Released if app::event_mouse_button() != MouseButton::Left => {
+                    false
+                }
+                Event::Enter | Event::Move => {
+                    let hit = hit_test_layout_icon(
+                        w.x(),
+                        w.y(),
+                        w.w(),
+                        w.h(),
+                        app::event_x(),
+                        app::event_y(),
+                    );
+                    let changed = {
+                        let mut s = st_ev.borrow_mut();
+                        if s.hovered_right_icon != hit {
+                            s.hovered_right_icon = hit;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    win_cursor.set_cursor(if hit.is_some() {
+                        Cursor::Hand
+                    } else {
+                        Cursor::Default
+                    });
+                    if changed {
+                        w.redraw();
+                    }
+                    true
+                }
+                Event::Leave | Event::Hide | Event::Deactivate => {
+                    let mut s = st_ev.borrow_mut();
+                    let changed = s.hovered_right_icon.is_some() || s.pressed_right_icon.is_some();
+                    s.hovered_right_icon = None;
+                    s.pressed_right_icon = None;
+                    drop(s);
+                    win_cursor.set_cursor(Cursor::Default);
+                    if changed {
+                        w.redraw();
+                    }
+                    true
+                }
+                Event::Push => {
+                    let hit = hit_test_layout_icon(
+                        w.x(),
+                        w.y(),
+                        w.w(),
+                        w.h(),
+                        app::event_x(),
+                        app::event_y(),
+                    );
+                    {
+                        let mut s = st_ev.borrow_mut();
+                        s.hovered_right_icon = hit;
+                        s.pressed_right_icon = hit;
+                    }
+                    w.redraw();
+                    true
+                }
+                Event::Released => {
+                    let hit = hit_test_layout_icon(
+                        w.x(),
+                        w.y(),
+                        w.w(),
+                        w.h(),
+                        app::event_x(),
+                        app::event_y(),
+                    );
+                    let prev = {
+                        let mut s = st_ev.borrow_mut();
+                        let p = s.pressed_right_icon.take();
+                        s.hovered_right_icon = hit;
+                        p
+                    };
+                    w.redraw();
+                    if prev.is_some() && prev == hit {
+                        match hit {
+                            Some(0) => sender.send(AppMsg::ToggleSidebar),
+                            Some(1) => sender.send(AppMsg::ToggleTerminalCorner),
+                            Some(2) => sender.send(AppMsg::OpenStyleDialog),
+                            _ => {}
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            });
+        }
+
         Self {
             bar,
             dots_widget,
             drag_widget,
+            run_button,
+            right_icons,
             state,
         }
     }
 
     /// Обновляет текст заголовка в шапке окна.
     pub fn set_title(&mut self, title: &str) {
-        self.state.borrow_mut().title = title.to_string();
-        self.bar.redraw();
+        let mut s = self.state.borrow_mut();
+        if s.title != title {
+            s.title = title.to_string();
+            drop(s);
+            self.bar.redraw();
+        }
+    }
+
+    /// Синхронизирует подсветку кнопок раскладки в правом верхнем углу (`◧` боковая / `⬓` нижняя консоль).
+    pub fn set_layout_state(&mut self, sidebar_open: bool, bottom_open: bool) {
+        let mut s = self.state.borrow_mut();
+        if s.sidebar_open != sidebar_open || s.bottom_open != bottom_open {
+            s.sidebar_open = sidebar_open;
+            s.bottom_open = bottom_open;
+            drop(s);
+            if let Some(w) = &mut self.right_icons {
+                w.redraw();
+            }
+            self.bar.redraw();
+        }
+    }
+
+    pub fn set_run_busy(&mut self, busy: bool) {
+        if let Some(button) = &mut self.run_button
+            && button.active() == busy
+        {
+            if busy {
+                button.set_label("Выполняется…");
+                button.set_tooltip("Сборка или запуск уже выполняется");
+                button.deactivate();
+            } else {
+                button.set_label("▶ Запуск  F9");
+                button.set_tooltip("Сохранить и запустить текущий файл (F9)");
+                button.activate();
+            }
+            self.bar.redraw();
+        }
     }
 
     /// Обновляет цвета и скин шапки при переключении темы.
@@ -457,8 +724,22 @@ impl CustomTitleBar {
             st.controls_style = cfg.window_controls;
             st.dots_cache.clear();
         }
+        if let Some(button) = &mut self.run_button {
+            style_button(button, cfg);
+            let (r, g, b) = chrome.surface_bg;
+            let (ar, ag, ab) = chrome.accent_rgb;
+            button.set_color(Color::color_average(
+                fltk_rgb(r, g, b),
+                fltk_rgb(ar, ag, ab),
+                0.78,
+            ));
+            button.set_visible_focus();
+        }
         self.dots_widget.redraw();
         self.drag_widget.redraw();
+        if let Some(w) = &mut self.right_icons {
+            w.redraw();
+        }
         self.bar.redraw();
     }
 }
@@ -593,60 +874,10 @@ fn build_hidpi_traffic_lights(
         WindowControlsStyle::MinimalGlyphs => active_colors,
     };
 
-    let sheen_tint = (
-        mix(245, key.neon_rgb.0, 0.16),
-        mix(248, key.neon_rgb.1, 0.16),
-        mix(255, key.neon_rgb.2, 0.16),
-    );
-
-    let mut rgb = Vec::with_capacity((phys_w * phys_h * 3) as usize);
+    let mut rgba = Vec::with_capacity((phys_w * phys_h * 4) as usize);
     for py in 0..phys_h {
-        let t = py as f32 / (phys_h - 1).max(1) as f32;
-        let (bg_r, bg_g, bg_b) = match key.ui_skin {
-            UiSkin::BasicFlat | UiSkin::ZedSharp => panel_rgb,
-            UiSkin::TactileMatte => {
-                let lift = (1.0 - t) * if is_dark { 0.05 } else { 0.22 };
-                (
-                    mix(panel_rgb.0, 255, lift),
-                    mix(panel_rgb.1, 252, lift),
-                    mix(panel_rgb.2, 246, lift),
-                )
-            }
-            UiSkin::NeonOutlined => {
-                let glow = t.powi(2) * 0.08;
-                (
-                    mix(panel_rgb.0, key.neon_rgb.0, glow),
-                    mix(panel_rgb.1, key.neon_rgb.1, glow),
-                    mix(panel_rgb.2, key.neon_rgb.2, glow),
-                )
-            }
-            UiSkin::LiquidGlass => {
-                let lift = (1.0 - t) * if is_dark { 0.09 } else { 0.42 };
-                (
-                    mix(panel_rgb.0, sheen_tint.0, lift),
-                    mix(panel_rgb.1, sheen_tint.1, lift),
-                    mix(panel_rgb.2, sheen_tint.2, lift),
-                )
-            }
-        };
-
-        let is_sep_line = py >= phys_h - (dpi.round() as i32).max(1);
-        let (base_r, base_g, base_b) = if is_sep_line {
-            if key.ui_skin == UiSkin::NeonOutlined {
-                (
-                    mix(key.border_rgb.0, key.neon_rgb.0, 0.65),
-                    mix(key.border_rgb.1, key.neon_rgb.1, 0.65),
-                    mix(key.border_rgb.2, key.neon_rgb.2, 0.65),
-                )
-            } else {
-                key.border_rgb
-            }
-        } else {
-            (bg_r, bg_g, bg_b)
-        };
-
         for px in 0..phys_w {
-            let mut out = (base_r, base_g, base_b);
+            let mut out = ControlPixel::new(panel_rgb, true);
             let xf = px as f32;
             let yf = py as f32;
 
@@ -682,11 +913,7 @@ fn build_hidpi_traffic_lights(
                             )
                         };
                         let alpha = cov * if idx == 0 { 0.94 } else { 0.85 };
-                        out = (
-                            mix(out.0, pill_col.0, alpha),
-                            mix(out.1, pill_col.1, alpha),
-                            mix(out.2, pill_col.2, alpha),
-                        );
+                        out.over(pill_col, alpha);
                     }
 
                     // Геометрический векторный глиф: × (0), — (1), □ (2)
@@ -725,11 +952,7 @@ fn build_hidpi_traffic_lights(
                         } else {
                             key.muted_rgb
                         };
-                        out = (
-                            mix(out.0, glyph_col.0, cov),
-                            mix(out.1, glyph_col.1, cov),
-                            mix(out.2, glyph_col.2, cov),
-                        );
+                        out.over(glyph_col, cov);
                     }
                 }
             } else {
@@ -813,23 +1036,17 @@ fn build_hidpi_traffic_lights(
                                 cb = mix(cb, 18, rim);
                             }
 
-                            out = (
-                                mix(out.0, cr, cov),
-                                mix(out.1, cg, cov),
-                                mix(out.2, cb, cov),
-                            );
+                            out.over((cr, cg, cb), cov);
                         }
                     }
                 }
             }
 
-            rgb.push(out.0);
-            rgb.push(out.1);
-            rgb.push(out.2);
+            out.append(&mut rgba);
         }
     }
 
-    RgbImage::new(&rgb, phys_w, phys_h, ColorDepth::Rgb8).ok()
+    RgbImage::new(&rgba, phys_w, phys_h, ColorDepth::Rgba8).ok()
 }
 
 #[inline]
@@ -838,4 +1055,251 @@ fn mix(a: u8, b: u8, t: f32) -> u8 {
     (a as f32 * (1.0 - t) + b as f32 * t)
         .round()
         .clamp(0.0, 255.0) as u8
+}
+
+fn layout_icon_rect(x: i32, y: i32, _w: i32, h: i32, index: usize) -> (i32, i32, i32, i32) {
+    let btn_w = 28;
+    let btn_h = 24;
+    let bx = x + 2 + (index as i32) * (btn_w + 3);
+    let by = y + (h - btn_h) / 2;
+    (bx, by, btn_w, btn_h)
+}
+
+fn hit_test_layout_icon(x: i32, y: i32, w: i32, h: i32, mx: i32, my: i32) -> Option<usize> {
+    for idx in 0..3 {
+        let (bx, by, bw, bh) = layout_icon_rect(x, y, w, h, idx);
+        if mx >= bx && mx < bx + bw && my >= by && my < by + bh {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn draw_ide_layout_icons(x: i32, y: i32, w: i32, h: i32, s: &HeaderThemeState) {
+    for idx in 0..3 {
+        let (bx, by, bw, bh) = layout_icon_rect(x, y, w, h, idx);
+        let is_hov = s.hovered_right_icon == Some(idx);
+        let is_active = match idx {
+            0 => s.sidebar_open,
+            1 => s.bottom_open,
+            _ => false,
+        };
+
+        if is_hov {
+            let pill = (
+                ((s.panel_rgb.0 as u16 * 2 + s.border_rgb.0 as u16 * 3) / 5) as u8,
+                ((s.panel_rgb.1 as u16 * 2 + s.border_rgb.1 as u16 * 3) / 5) as u8,
+                ((s.panel_rgb.2 as u16 * 2 + s.border_rgb.2 as u16 * 3) / 5) as u8,
+            );
+            draw::set_draw_color(fltk_rgb(pill.0, pill.1, pill.2));
+            draw::draw_rounded_rectf(bx, by, bw, bh, 5);
+        }
+
+        let stroke = if is_active || is_hov {
+            s.text_rgb
+        } else {
+            s.muted_rgb
+        };
+        let fill_accent = s.neon_rgb;
+
+        let ix = bx + (bw - 14) / 2;
+        let iy = by + (bh - 12) / 2;
+        let iw = 14;
+        let ih = 12;
+
+        match idx {
+            // 0: Боковая панель структуры кода `◧` (Ctrl+B)
+            0 => {
+                draw::set_draw_color(fltk_rgb(stroke.0, stroke.1, stroke.2));
+                draw::draw_rect(ix, iy, iw, ih);
+                draw::draw_yxline(ix + 5, iy, iy + ih - 1);
+                if is_active {
+                    draw::set_draw_color(fltk_rgb(fill_accent.0, fill_accent.1, fill_accent.2));
+                    draw::draw_rectf(ix + 1, iy + 1, 4, ih - 2);
+                }
+            }
+            // 1: Нижняя панель / консоль сборки `⬓` (Ctrl+J)
+            1 => {
+                draw::set_draw_color(fltk_rgb(stroke.0, stroke.1, stroke.2));
+                draw::draw_rect(ix, iy, iw, ih);
+                draw::draw_xyline(ix, iy + ih - 5, ix + iw - 1);
+                if is_active {
+                    draw::set_draw_color(fltk_rgb(fill_accent.0, fill_accent.1, fill_accent.2));
+                    draw::draw_rectf(ix + 1, iy + ih - 4, iw - 2, 3);
+                }
+            }
+            // 2: Настройка тем и стилей `⚙` (3 ползунка эквалайзера)
+            _ => {
+                draw::set_draw_color(fltk_rgb(stroke.0, stroke.1, stroke.2));
+                for (row_dy, knob_dx) in [(2, 4), (6, 9), (10, 5)] {
+                    draw::draw_xyline(ix, iy + row_dy, ix + iw - 1);
+                    draw::set_draw_color(fltk_rgb(fill_accent.0, fill_accent.1, fill_accent.2));
+                    draw::draw_rectf(ix + knob_dx - 1, iy + row_dy - 1, 3, 3);
+                    draw::set_draw_color(fltk_rgb(stroke.0, stroke.1, stroke.2));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SplitterAxis {
+    /// Вертикальная грань `↔` (изменяет ширину боковой панели слева).
+    Vertical,
+    /// Горизонтальная грань `↕` (изменяет высоту консоли/поиска снизу).
+    Horizontal,
+}
+
+/// Создаёт интерактивный разделитель панелей (Sash) в стиле VS Code / Zed с подсветкой
+/// при наведении, перетаскиванием мышью и сбросом размера по двойному клику.
+pub fn create_panel_splitter<G, D, R>(
+    win: &Window,
+    axis: SplitterAxis,
+    live_cfg: Rc<RefCell<EditorStyleConfig>>,
+    get_current_size: G,
+    mut on_drag_size: D,
+    mut on_reset_size: R,
+) -> Widget
+where
+    G: Fn() -> i32 + 'static,
+    D: FnMut(i32) + 'static,
+    R: FnMut() + 'static,
+{
+    let mut sash = Widget::default();
+    let hovered = Rc::new(Cell::new(false));
+    let dragging = Rc::new(Cell::new(false));
+    let start_coord = Rc::new(Cell::new(0i32));
+    let start_size = Rc::new(Cell::new(0i32));
+
+    {
+        let hov = Rc::clone(&hovered);
+        let drg = Rc::clone(&dragging);
+        sash.draw(move |w| {
+            if w.w() <= 0 || w.h() <= 0 {
+                return;
+            }
+            let cfg = live_cfg.borrow();
+            let chrome = cfg.chrome_palette();
+            draw::set_draw_color(fltk_rgb(
+                chrome.panel_bg.0,
+                chrome.panel_bg.1,
+                chrome.panel_bg.2,
+            ));
+            draw::draw_rectf(w.x(), w.y(), w.w(), w.h());
+
+            let active = hov.get() || drg.get();
+            let line_col = if active {
+                chrome.neon_rgb
+            } else {
+                chrome.border_rgb
+            };
+            draw::set_draw_color(fltk_rgb(line_col.0, line_col.1, line_col.2));
+
+            match axis {
+                SplitterAxis::Vertical => {
+                    let cx = w.x() + w.w() / 2;
+                    draw::draw_yxline(cx, w.y(), w.y() + w.h() - 1);
+                    if active {
+                        draw::draw_yxline(cx + 1, w.y(), w.y() + w.h() - 1);
+                    }
+                }
+                SplitterAxis::Horizontal => {
+                    let cy = w.y() + w.h() / 2;
+                    draw::draw_xyline(w.x(), cy, w.x() + w.w() - 1);
+                    if active {
+                        draw::draw_xyline(w.x(), cy + 1, w.x() + w.w() - 1);
+                    } else {
+                        // Тонкая центральная ручка-индикатор (28px), показывающая возможность растягивания
+                        let grip_w = 28.min(w.w() / 3);
+                        if grip_w >= 10 {
+                            let gx = w.x() + (w.w() - grip_w) / 2;
+                            draw::set_draw_color(fltk_rgb(
+                                chrome.muted_fg.0,
+                                chrome.muted_fg.1,
+                                chrome.muted_fg.2,
+                            ));
+                            draw::draw_xyline(gx, cy, gx + grip_w);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let mut win_cur = win.clone();
+        let hov = Rc::clone(&hovered);
+        let drg = Rc::clone(&dragging);
+        let s_coord = Rc::clone(&start_coord);
+        let s_size = Rc::clone(&start_size);
+        let resize_cursor = match axis {
+            SplitterAxis::Vertical => Cursor::WE,
+            SplitterAxis::Horizontal => Cursor::NS,
+        };
+
+        sash.handle(move |w, ev| match ev {
+            Event::Enter | Event::Move => {
+                win_cur.set_cursor(resize_cursor);
+                if !hov.get() {
+                    hov.set(true);
+                    w.redraw();
+                }
+                true
+            }
+            Event::Leave => {
+                if !drg.get() {
+                    win_cur.set_cursor(Cursor::Default);
+                }
+                if hov.get() {
+                    hov.set(false);
+                    w.redraw();
+                }
+                true
+            }
+            Event::Push => {
+                if app::event_clicks() {
+                    drg.set(false);
+                    on_reset_size();
+                    return true;
+                }
+                drg.set(true);
+                s_coord.set(match axis {
+                    SplitterAxis::Vertical => app::event_x_root(),
+                    SplitterAxis::Horizontal => app::event_y_root(),
+                });
+                s_size.set(get_current_size());
+                win_cur.set_cursor(resize_cursor);
+                w.redraw();
+                true
+            }
+            Event::Drag => {
+                if !drg.get() {
+                    return true;
+                }
+                let next_size = match axis {
+                    SplitterAxis::Vertical => {
+                        let dx = app::event_x_root() - s_coord.get();
+                        s_size.get() + dx
+                    }
+                    SplitterAxis::Horizontal => {
+                        let dy = s_coord.get() - app::event_y_root();
+                        s_size.get() + dy
+                    }
+                };
+                on_drag_size(next_size);
+                true
+            }
+            Event::Released => {
+                drg.set(false);
+                if !hov.get() {
+                    win_cur.set_cursor(Cursor::Default);
+                }
+                w.redraw();
+                true
+            }
+            _ => false,
+        });
+    }
+
+    sash
 }

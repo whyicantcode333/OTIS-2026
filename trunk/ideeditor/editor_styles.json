@@ -1,6 +1,6 @@
 {
   "ui_skin": "ZedSharp",
-  "window_controls": "MacTrafficLights",
+  "window_controls": "MinimalGlyphs",
   "cursor_shape": "Line",
   "highlight_active_line": true,
   "highlight_matching_brackets": true,

@@ -17,7 +17,7 @@ use fltk::{
     app,
     browser::HoldBrowser,
     button::{Button, CheckButton},
-    enums::{Align, CallbackTrigger, Color, Font, FrameType},
+    enums::{Align, CallbackTrigger, Color, Font, FrameType, Key},
     frame::Frame,
     group::{Flex, FlexType, Group},
     input::Input,
@@ -57,7 +57,7 @@ pub struct BottomPanel {
     info_pane: Flex,
     search_mode_button: Button,
     info_mode_button: Button,
-    run_button: Button,
+    reveal_error: bool,
     close_button: Button,
     find_input: Input,
     replace_input: Input,
@@ -70,6 +70,7 @@ pub struct BottomPanel {
     search_status: Frame,
     search_browser: HoldBrowser,
     search_matches: Vec<SearchMatch>,
+    search_context: Option<(usize, u64, SearchQuery)>,
     current_match: Option<usize>,
     info_summary: Frame,
     breakpoint_browser: HoldBrowser,
@@ -96,17 +97,12 @@ impl BottomPanel {
         search_mode_button.emit(sender, AppMsg::ShowSearchPanel);
         header.fixed(&search_mode_button, 118);
 
-        let mut info_mode_button = Button::default().with_label("Инфо / Консоль");
-        info_mode_button.set_tooltip("Показать информацию, breakpoints и консоль сборки");
+        let mut info_mode_button = Button::default().with_label("Вывод");
+        info_mode_button.set_tooltip("Показать вывод программы и точки останова");
         info_mode_button.emit(sender, AppMsg::ShowInfoPanel);
-        header.fixed(&info_mode_button, 128);
+        header.fixed(&info_mode_button, 78);
 
         let _header_spacer = Frame::default();
-
-        let mut run_button = Button::default().with_label("▶ Запуск (F9)");
-        run_button.set_tooltip("Скомпилировать и запустить текущий файл (F9)");
-        run_button.emit(sender, AppMsg::RunCurrent);
-        header.fixed(&run_button, 138);
 
         let mut close_button = Button::default().with_label("×");
         close_button.set_tooltip("Скрыть нижнюю панель (Ctrl+J)");
@@ -134,8 +130,13 @@ impl BottomPanel {
         labels.push(find_label);
 
         let mut find_input = Input::default();
-        find_input.set_trigger(CallbackTrigger::EnterKeyAlways);
-        find_input.emit(sender, AppMsg::SearchFind);
+        find_input.set_trigger(CallbackTrigger::Changed | CallbackTrigger::EnterKeyAlways);
+        find_input.set_callback(move |_| {
+            sender.send(match app::event_key() {
+                Key::Enter | Key::KPEnter => AppMsg::SearchFind,
+                _ => AppMsg::SearchQueryChanged,
+            });
+        });
 
         let mut replace_label = Frame::default().with_label("Заменить на:");
         replace_label.set_align(Align::Right | Align::Inside);
@@ -145,12 +146,16 @@ impl BottomPanel {
         let replace_input = Input::default();
 
         let mut regex_check = CheckButton::default().with_label("Regex");
+        regex_check.clear_visible_focus();
         regex_check.set_tooltip("Использовать регулярное выражение");
+        regex_check.emit(sender, AppMsg::SearchQueryChanged);
         search_fields.fixed(&regex_check, 72);
 
         let mut case_check = CheckButton::default().with_label("Aa");
+        case_check.clear_visible_focus();
         case_check.set_tooltip("Учитывать регистр");
         case_check.set_value(true);
+        case_check.emit(sender, AppMsg::SearchQueryChanged);
         search_fields.fixed(&case_check, 48);
 
         search_fields.end();
@@ -269,7 +274,7 @@ impl BottomPanel {
             info_pane,
             search_mode_button,
             info_mode_button,
-            run_button,
+            reveal_error: false,
             close_button,
             find_input,
             replace_input,
@@ -282,6 +287,7 @@ impl BottomPanel {
             search_status,
             search_browser,
             search_matches: Vec::new(),
+            search_context: None,
             current_match: None,
             info_summary,
             breakpoint_browser,
@@ -294,6 +300,15 @@ impl BottomPanel {
         panel.apply_theme(cfg);
         panel.append_log("Микро-IDE готова к работе.", None);
         panel
+    }
+
+    pub fn report_error(&mut self, error: &str) {
+        self.reveal_error = true;
+        self.append_log(&format!("ОШИБКА: {error}"), None);
+    }
+
+    pub fn take_error_reveal_request(&mut self) -> bool {
+        std::mem::take(&mut self.reveal_error)
     }
 
     pub fn show_search_mode(&mut self) {
@@ -387,17 +402,27 @@ impl BottomPanel {
         self.search_matches.get(index).cloned()
     }
 
-    pub fn clear_stale_search_results(&mut self) {
-        if !self.search_matches.is_empty() || self.current_match.is_some() {
-            self.search_matches.clear();
-            self.current_match = None;
-            self.search_browser.clear();
-            self.search_browser.set_position(0);
-            self.search_status
-                .set_label("Текст изменён — нажмите «Найти» для обновления результатов");
-            self.search_browser.redraw();
-            self.search_status.redraw();
+    pub fn set_search_context(&mut self, doc_id: usize, revision: u64, query: SearchQuery) {
+        self.search_context = Some((doc_id, revision, query));
+    }
+
+    /// Сбрасывает устаревшие результаты и возвращает ID вкладки для снятия подсветки.
+    pub fn invalidate_search_context(&mut self, active: Option<(usize, u64)>) -> Option<usize> {
+        let (doc_id, revision, query) = self.search_context.as_ref()?;
+        if active == Some((*doc_id, *revision)) && *query == self.search_query() {
+            return None;
         }
+        let doc_id = *doc_id;
+        self.search_context = None;
+        self.search_matches.clear();
+        self.current_match = None;
+        self.search_browser.clear();
+        self.search_browser.set_position(0);
+        self.search_status
+            .set_label("Нажмите «Найти» для обновления результатов");
+        self.search_browser.redraw();
+        self.search_status.redraw();
+        Some(doc_id)
     }
 
     pub fn next_search_match(&mut self) -> Option<SearchMatch> {
@@ -421,6 +446,10 @@ impl BottomPanel {
             self.search_matches.len()
         ));
         self.search_matches.get(next).cloned()
+    }
+
+    pub fn is_info_mode(&self) -> bool {
+        self.mode == PanelMode::Info
     }
 
     pub fn update_info(&mut self, line: usize, column: usize, breakpoints: &[usize]) {
@@ -568,7 +597,6 @@ impl BottomPanel {
         for button in [
             &mut self.search_mode_button,
             &mut self.info_mode_button,
-            &mut self.run_button,
             &mut self.close_button,
             &mut self.find_button,
             &mut self.next_button,

@@ -342,7 +342,7 @@ impl ThemePreset {
 
     pub fn display_name(self) -> &'static str {
         match self {
-            ThemePreset::PureBlack => "Чисто чёрная (По умолчанию)",
+            ThemePreset::PureBlack => "Тёмная (По умолчанию)",
             ThemePreset::HatsuneMiku => "Hatsune Miku (Бирюза и маджента)",
             ThemePreset::AutumnRose => "Dark Autumn Rose (Осенняя роза)",
             ThemePreset::MidnightAiress => "Midnight Airess (Маджента нуар)",
@@ -353,7 +353,7 @@ impl ThemePreset {
             ThemePreset::EverforestDark => "Everforest Dark (Спокойный лес)",
             ThemePreset::VesperOled => "Vesper OLED (Уголь, медь и мята)",
             ThemePreset::SynthWave84 => "SynthWave '84 (Неоновый ретровейв)",
-            ThemePreset::PureWhite => "Чисто белая (#FFFFFF)",
+            ThemePreset::PureWhite => "Светлая (#FFFFFF)",
             ThemePreset::RosePineDawn => "Rosé Pine Dawn (Матовая бумага)",
             ThemePreset::GruvboxMaterialLight => "Gruvbox Material Light (Тёплый пергамент)",
             ThemePreset::EverforestLight => "Everforest Light (Утренний шалфей)",

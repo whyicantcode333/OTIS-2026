@@ -11,7 +11,7 @@ use crate::{
 };
 use fltk::{
     app, draw,
-    enums::{Align, Color, Event, Font, FrameType, Key, Shortcut},
+    enums::{Align, Color, Event, Font, FrameType, Key, LabelType, Shortcut},
     group::{Flex, FlexType, Group},
     prelude::*,
     text::{PositionType, StyleTableEntryExt, TextAttr, TextBuffer, TextEditor, WrapMode},
@@ -31,6 +31,8 @@ pub enum AppMsg {
     FileSave,
     FileSaveAs,
     CloseActiveTab,
+    CloseTab(usize),
+    ActivateTab(usize),
     AppExit,
     TabSwitched,
     BufferChanged(usize),
@@ -48,11 +50,13 @@ pub enum AppMsg {
     ToggleBreakpoint(usize, usize),
     ToggleSidebar,
     ToggleBottomPanel,
+    ToggleTerminalCorner,
     HideBottomPanel,
     ShowSearchPanel,
     ShowInfoPanel,
     SidebarSymbolChosen,
     SearchFind,
+    SearchQueryChanged,
     SearchNext,
     SearchReplace,
     SearchReplaceAll,
@@ -240,7 +244,8 @@ impl EditorTab {
         let (x, y, w, h) = area;
         let mut container = Flex::new(x, y, w, h, None).with_type(FlexType::Row);
         container.set_label(&format!("  {}  ", tab_title));
-        container.set_margins(0, 6, 0, 0);
+        container.set_label_type(LabelType::None);
+        container.set_margins(0, 0, 0, 0);
         container.set_pad(0);
 
         let mut buffer = TextBuffer::default();

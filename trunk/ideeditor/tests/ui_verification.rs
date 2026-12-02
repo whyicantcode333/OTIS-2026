@@ -1,7 +1,10 @@
-use fltk::{app, group::Tabs, prelude::*, text::TextAttr, window::Window};
+use fltk::{
+    app, button::Button, group::Tabs, menu::Choice, prelude::*, text::TextAttr, window::Window,
+};
 use ideeditor::{
     model::{
-        analyzer::SearchMatch,
+        analyzer::{SearchMatch, SourceLanguage, extract_symbols_for_document},
+        document::Workspace,
         style_config::{
             ColumnRuler, CursorShape, EditorStyleConfig, ThemePreset, UiSkin, WindowControlsStyle,
         },
@@ -11,7 +14,9 @@ use ideeditor::{
         editor_tab::{AppMsg, EditorTab, build_fltk_style_table},
         sidebar::CodeSidebar,
         style_dialog::StyleDialog,
-        theme::{apply_global_fltk_theme, register_custom_frames},
+        tab_bar::IdeTabBar,
+        theme::{apply_global_fltk_theme, register_custom_frames, style_button, style_choice},
+        titlebar::{CustomTitleBar, SplitterAxis, create_panel_splitter},
     },
 };
 use std::collections::HashSet;
@@ -231,15 +236,25 @@ fn editor_tab_reacts_to_edits_themes_guides_and_keeps_style_buffer_in_sync() {
         assert_eq!(style_dialog.selected_cursor_shape(), cursor);
     }
 
-    bottom_panel.set_search_results(vec![SearchMatch {
+    let found = SearchMatch {
         byte_start: 0,
         byte_end: 2,
         line: 1,
         col: 1,
         line_text: "fn changed() {}".to_string(),
-    }]);
-    assert_eq!(bottom_panel.search_match_count(), 1);
-    bottom_panel.clear_stale_search_results();
+    };
+    for next_context in [Some((8, 0)), Some((7, 1)), None] {
+        bottom_panel.set_search_context(7, 0, bottom_panel.search_query());
+        bottom_panel.set_search_results(vec![found.clone()]);
+        assert_eq!(bottom_panel.invalidate_search_context(Some((7, 0))), None);
+        assert_eq!(bottom_panel.search_match_count(), 1);
+        assert_eq!(bottom_panel.invalidate_search_context(next_context), Some(7));
+        assert_eq!(bottom_panel.search_match_count(), 0);
+        assert!(bottom_panel.next_search_match().is_none());
+    }
+    bottom_panel.set_search_context(7, 0, ideeditor::model::analyzer::SearchQuery::plain("fn"));
+    bottom_panel.set_search_results(vec![found]);
+    assert_eq!(bottom_panel.invalidate_search_context(Some((7, 0))), Some(7));
     assert_eq!(bottom_panel.search_match_count(), 0);
 
     bottom_panel.update_info(3, 5, &[2, 7]);
@@ -334,6 +349,96 @@ fn editor_tab_reacts_to_edits_themes_guides_and_keeps_style_buffer_in_sync() {
         }
     }
     combined_win.hide();
+
+    // 7. Проверка новых взрослых IDE-компонентов:
+    //    - глобальное отключение пунктирной фокусной рамки FLTK (`!app::visible_focus()`);
+    //    - `IdeTabBar` с синхронизацией документов и тем;
+    //    - `CustomTitleBar::new_ide_header` с адаптивной шапкой и переключателями панелей;
+    //    - интерактивные сплиттеры и отображение структуры C++ / Python в `CodeSidebar`.
+    assert!(
+        !app::visible_focus(),
+        "Пунктирная фокусная рамка FLTK должна быть глобально отключена"
+    );
+    let mut polish_win = Window::new(40, 40, 960, 620, "IDE UX Polish Verification");
+    let live_cfg = std::rc::Rc::new(std::cell::RefCell::new(EditorStyleConfig::default()));
+    let mut header = CustomTitleBar::new_ide_header(
+        &polish_win,
+        &EditorStyleConfig::default(),
+        sender,
+        || {},
+        |_| {},
+    );
+    header.set_layout_state(true, true);
+    let mut ide_bar = IdeTabBar::new(&EditorStyleConfig::default(), sender);
+    let _v_split = create_panel_splitter(
+        &polish_win,
+        SplitterAxis::Vertical,
+        std::rc::Rc::clone(&live_cfg),
+        || 230,
+        |_| {},
+        || {},
+    );
+    let _h_split = create_panel_splitter(
+        &polish_win,
+        SplitterAxis::Horizontal,
+        std::rc::Rc::clone(&live_cfg),
+        || 210,
+        |_| {},
+        || {},
+    );
+    let mut test_choice = Choice::new(10, 120, 180, 28, None);
+    let mut test_btn = Button::new(200, 120, 100, 28, "Тест");
+    style_choice(&mut test_choice, &EditorStyleConfig::default());
+    style_button(&mut test_btn, &EditorStyleConfig::default());
+    assert!(!test_choice.has_visible_focus());
+    assert!(!test_btn.has_visible_focus());
+    let mut outline_sidebar = CodeSidebar::new(&EditorStyleConfig::default(), sender);
+    polish_win.end();
+    polish_win.show();
+
+    let mut ws = Workspace::new();
+    let id1 = ws.create_empty_doc();
+    let id2 = ws.create_empty_doc();
+    ws.get_mut(id1).unwrap().is_dirty = true;
+    ide_bar.sync_from_workspace(&ws);
+    assert_eq!(ws.active_doc().map(|d| d.id), Some(id2));
+
+    let (py_lang, py_syms) = extract_symbols_for_document(
+        Some(std::path::Path::new("model.py")),
+        "class Net:\n    def forward(self, x):\n        return x\n",
+    );
+    assert_eq!(py_lang, SourceLanguage::Python);
+    outline_sidebar.update_symbols_for_language(py_lang, py_syms);
+
+    // Сжимаем окно до компактной ширины — шапка и полоса вкладок не должны паниковать
+    polish_win.resize(40, 40, 460, 400);
+    header.set_layout_state(false, false);
+    ide_bar.apply_theme(&EditorStyleConfig::from_preset(ThemePreset::RosePine));
+    let _ = app::wait_for(0.03);
+
+    header.apply_theme(&EditorStyleConfig::default());
+    while receiver.recv().is_some() {}
+    let mut run = header
+        .bar
+        .clone()
+        .into_iter()
+        .filter_map(|child| child.as_group())
+        .flat_map(|group| group.into_iter())
+        .find(|widget| widget.label().contains("F9"))
+        .expect("one run control in the header");
+    assert!(run.active());
+    run.do_callback();
+    assert!(matches!(receiver.recv(), Some(AppMsg::RunCurrent)));
+
+    header.set_run_busy(true);
+    assert!(!run.active());
+    assert_eq!(run.label(), "Выполняется…");
+    header.apply_theme(&EditorStyleConfig::light_preset());
+    assert!(!run.active());
+    header.set_run_busy(false);
+    assert!(run.active());
+    assert!(run.label().contains("F9"));
+    polish_win.hide();
 }
 
 fn gui_environment_available() -> bool {

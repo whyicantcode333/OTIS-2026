@@ -544,6 +544,7 @@ impl StyleDialog {
         style_choice(&mut self.ruler_choice, cfg);
 
         for chk in [&mut self.chk_active_line, &mut self.chk_brackets] {
+            chk.clear_visible_focus();
             chk.set_color(surface_col);
             chk.set_selection_color(neon_col);
             chk.set_label_color(text_col);

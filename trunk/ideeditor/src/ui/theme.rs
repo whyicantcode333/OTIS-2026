@@ -42,9 +42,11 @@ struct CapsuleCacheKey {
     border_rgb: (u8, u8, u8),
     neon_rgb: (u8, u8, u8),
     state: ControlState,
+    transparent: bool,
 }
 
 thread_local! {
+    static TRANSPARENT_CONTROLS: Cell<bool> = const { Cell::new(false) };
     static CURRENT_UI_SKIN: Cell<UiSkin> = const { Cell::new(UiSkin::LiquidGlass) };
     static CURRENT_PANEL_BG: Cell<(u8, u8, u8)> = const { Cell::new((235, 242, 250)) };
     static CURRENT_BORDER_RGB: Cell<(u8, u8, u8)> = const { Cell::new((188, 206, 230)) };
@@ -70,6 +72,52 @@ fn mix_u8(a: u8, b: u8, t: f32) -> u8 {
     (a as f32 * (1.0 - t) + b as f32 * t)
         .round()
         .clamp(0.0, 255.0) as u8
+}
+
+// The title bar repaints its gradient before drawing its children. Keep their
+// antialiased edges transparent instead of baking a flat rectangle into them.
+pub(super) fn with_transparent_controls(draw: impl FnOnce()) {
+    TRANSPARENT_CONTROLS.with(|flag| {
+        let previous = flag.replace(true);
+        draw();
+        flag.set(previous);
+    });
+}
+
+pub(super) struct ControlPixel {
+    rgb: (u8, u8, u8),
+    alpha: f32,
+}
+
+impl ControlPixel {
+    pub(super) fn new(rgb: (u8, u8, u8), transparent: bool) -> Self {
+        Self {
+            rgb,
+            alpha: if transparent { 0.0 } else { 1.0 },
+        }
+    }
+
+    pub(super) fn over(&mut self, rgb: (u8, u8, u8), opacity: f32) {
+        if opacity <= 0.0 {
+            return;
+        }
+        self.alpha = opacity + self.alpha * (1.0 - opacity);
+        let weight = opacity / self.alpha;
+        self.rgb = (
+            mix_u8(self.rgb.0, rgb.0, weight),
+            mix_u8(self.rgb.1, rgb.1, weight),
+            mix_u8(self.rgb.2, rgb.2, weight),
+        );
+    }
+
+    pub(super) fn append(self, pixels: &mut Vec<u8>) {
+        pixels.extend_from_slice(&[
+            self.rgb.0,
+            self.rgb.1,
+            self.rgb.2,
+            (self.alpha * 255.0).round() as u8,
+        ]);
+    }
 }
 
 /// Генерирует изображение капсулы «Liquid Glass» в физическом разрешении экрана (HiDPI 1:1)
@@ -103,7 +151,7 @@ fn build_liquid_glass_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage> 
     let rim_width = 2.1 * dpi;
     let shadow_spread = 2.4 * dpi;
 
-    let mut pixels = Vec::with_capacity((w * h * 3) as usize);
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
 
     for py in 0..h {
         let yf = py as f32;
@@ -130,9 +178,8 @@ fn build_liquid_glass_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage> 
                 } else {
                     0.0
                 };
-            let mut out_r = mix_u8(br, 0, shadow_alpha);
-            let mut out_g = mix_u8(bg, 4, shadow_alpha);
-            let mut out_b = mix_u8(bb, 12, shadow_alpha);
+            let mut out = ControlPixel::new(key.bg_rgb, key.transparent);
+            out.over((0, 4, 12), shadow_alpha);
 
             // 4x4 субпиксельное сглаживание (16x MSAA) вдоль изогнутого края капсулы
             let coverage = if dist < -1.0 {
@@ -256,18 +303,14 @@ fn build_liquid_glass_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage> 
                     }
                 }
 
-                out_r = mix_u8(out_r, gr, coverage);
-                out_g = mix_u8(out_g, gg, coverage);
-                out_b = mix_u8(out_b, gb, coverage);
+                out.over((gr, gg, gb), coverage);
             }
 
-            pixels.push(out_r);
-            pixels.push(out_g);
-            pixels.push(out_b);
+            out.append(&mut pixels);
         }
     }
 
-    RgbImage::new(&pixels, w, h, ColorDepth::Rgb8).ok()
+    RgbImage::new(&pixels, w, h, ColorDepth::Rgba8).ok()
 }
 
 /// Генерирует строгий плоский HiDPI-контрол «Базовый минималистичный (IDE)» (в духе Zed / VS Code)
@@ -349,7 +392,7 @@ fn build_basic_flat_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage> {
         )
     };
 
-    let mut pixels = Vec::with_capacity((w * h * 3) as usize);
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
 
     for py in 0..h {
         let yf = py as f32;
@@ -375,9 +418,7 @@ fn build_basic_flat_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage> {
                 inside as f32 / 16.0
             };
 
-            let mut out_r = br;
-            let mut out_g = bg;
-            let mut out_b = bb;
+            let mut out = ControlPixel::new(key.bg_rgb, key.transparent);
 
             if coverage > 0.0 {
                 let (mut ir, mut ig, mut ib) = (surf_r, surf_g, surf_b);
@@ -387,18 +428,14 @@ fn build_basic_flat_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage> {
                     ig = mix_u8(ig, bord_g, bt);
                     ib = mix_u8(ib, bord_b, bt);
                 }
-                out_r = mix_u8(out_r, ir, coverage);
-                out_g = mix_u8(out_g, ig, coverage);
-                out_b = mix_u8(out_b, ib, coverage);
+                out.over((ir, ig, ib), coverage);
             }
 
-            pixels.push(out_r);
-            pixels.push(out_g);
-            pixels.push(out_b);
+            out.append(&mut pixels);
         }
     }
 
-    RgbImage::new(&pixels, w, h, ColorDepth::Rgb8).ok()
+    RgbImage::new(&pixels, w, h, ColorDepth::Rgba8).ok()
 }
 
 #[inline]
@@ -512,14 +549,14 @@ fn build_tactile_matte_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage>
         )
     };
 
-    let mut pixels = Vec::with_capacity((w * h * 3) as usize);
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
 
     for py in 0..h {
         let yf = py as f32;
         let v = ((yf - (cy - half_h)) / (2.0 * half_h).max(1.0)).clamp(0.0, 1.0);
         for px in 0..w {
             let xf = px as f32;
-            let mut out = (br, bg, bb);
+            let mut out = ControlPixel::new(key.bg_rgb, key.transparent);
 
             // Нижняя тактильная кромка кейкапа
             if lip_h > 0.0 {
@@ -527,11 +564,7 @@ fn build_tactile_matte_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage>
                 let lip_cov =
                     msaa16_coverage(xf, yf - lip_h, cx, cy, half_w, half_h, radius, lip_dist);
                 if lip_cov > 0.0 {
-                    out = (
-                        mix_u8(out.0, lip_col.0, lip_cov),
-                        mix_u8(out.1, lip_col.1, lip_cov),
-                        mix_u8(out.2, lip_col.2, lip_cov),
-                    );
+                    out.over(lip_col, lip_cov);
                 }
             }
 
@@ -565,20 +598,14 @@ fn build_tactile_matte_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage>
                     ib = mix_u8(ib, key.border_rgb.2, bt);
                 }
 
-                out = (
-                    mix_u8(out.0, ir, cov),
-                    mix_u8(out.1, ig, cov),
-                    mix_u8(out.2, ib, cov),
-                );
+                out.over((ir, ig, ib), cov);
             }
 
-            pixels.push(out.0);
-            pixels.push(out.1);
-            pixels.push(out.2);
+            out.append(&mut pixels);
         }
     }
 
-    RgbImage::new(&pixels, w, h, ColorDepth::Rgb8).ok()
+    RgbImage::new(&pixels, w, h, ColorDepth::Rgba8).ok()
 }
 
 /// Генерирует скин «Zed / TUI Sharp» — острые углы 2px, чистая плоская заливка и акцентная полоска.
@@ -588,7 +615,6 @@ fn build_zed_sharp_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage> {
         return None;
     }
 
-    let (br, bg, bb) = key.bg_rgb;
     let (cr, cg, cb) = key.fg_rgb;
     let wf = w as f32;
     let hf = h as f32;
@@ -625,7 +651,7 @@ fn build_zed_sharp_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage> {
     };
 
     let accent_strip_y = (cy + half_h) - (1.8 * dpi).max(1.5);
-    let mut pixels = Vec::with_capacity((w * h * 3) as usize);
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
 
     for py in 0..h {
         let yf = py as f32;
@@ -634,7 +660,7 @@ fn build_zed_sharp_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage> {
             let dist = sdf_rounded_rect(xf, yf, cx, cy, half_w, half_h, radius);
             let cov = msaa16_coverage(xf, yf, cx, cy, half_w, half_h, radius, dist);
 
-            let mut out = (br, bg, bb);
+            let mut out = ControlPixel::new(key.bg_rgb, key.transparent);
             if cov > 0.0 {
                 let mut inner = surf;
                 if key.state != ControlState::Normal && yf >= accent_strip_y {
@@ -647,20 +673,14 @@ fn build_zed_sharp_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage> {
                         mix_u8(inner.2, bord.2, bt),
                     );
                 }
-                out = (
-                    mix_u8(out.0, inner.0, cov),
-                    mix_u8(out.1, inner.1, cov),
-                    mix_u8(out.2, inner.2, cov),
-                );
+                out.over(inner, cov);
             }
 
-            pixels.push(out.0);
-            pixels.push(out.1);
-            pixels.push(out.2);
+            out.append(&mut pixels);
         }
     }
 
-    RgbImage::new(&pixels, w, h, ColorDepth::Rgb8).ok()
+    RgbImage::new(&pixels, w, h, ColorDepth::Rgba8).ok()
 }
 
 /// Генерирует скин «Neon Outlined» — тёмная капсула с неоновым контуром и мягким внешним свечением (SDF glow).
@@ -713,7 +733,7 @@ fn build_neon_outlined_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage>
         mix_u8(key.border_rgb.2, neon.2, rim_mix),
     );
 
-    let mut pixels = Vec::with_capacity((w * h * 3) as usize);
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
 
     for py in 0..h {
         let yf = py as f32;
@@ -721,16 +741,12 @@ fn build_neon_outlined_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage>
             let xf = px as f32;
             let dist = sdf_rounded_rect(xf, yf, cx, cy, half_w, half_h, radius);
 
-            let mut out = (br, bg, bb);
+            let mut out = ControlPixel::new(key.bg_rgb, key.transparent);
 
             // Внешнее неоновое свечение вокруг капсулы (0 <= dist < glow_spread)
             if dist >= -0.4 && dist < glow_spread {
                 let glow_t = ((glow_spread - dist.max(0.0)) / glow_spread).powi(2) * glow_peak;
-                out = (
-                    mix_u8(out.0, neon.0, glow_t),
-                    mix_u8(out.1, neon.1, glow_t),
-                    mix_u8(out.2, neon.2, glow_t),
-                );
+                out.over(neon, glow_t);
             }
 
             let cov = msaa16_coverage(xf, yf, cx, cy, half_w, half_h, radius, dist);
@@ -744,20 +760,14 @@ fn build_neon_outlined_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage>
                         mix_u8(inner.2, rim_col.2, bt),
                     );
                 }
-                out = (
-                    mix_u8(out.0, inner.0, cov),
-                    mix_u8(out.1, inner.1, cov),
-                    mix_u8(out.2, inner.2, cov),
-                );
+                out.over(inner, cov);
             }
 
-            pixels.push(out.0);
-            pixels.push(out.1);
-            pixels.push(out.2);
+            out.append(&mut pixels);
         }
     }
 
-    RgbImage::new(&pixels, w, h, ColorDepth::Rgb8).ok()
+    RgbImage::new(&pixels, w, h, ColorDepth::Rgba8).ok()
 }
 
 fn draw_custom_control_box(x: i32, y: i32, w: i32, h: i32, col: Color, state: ControlState) {
@@ -781,6 +791,7 @@ fn draw_custom_control_box(x: i32, y: i32, w: i32, h: i32, col: Color, state: Co
         border_rgb,
         neon_rgb,
         state,
+        transparent: TRANSPARENT_CONTROLS.with(Cell::get),
     };
 
     let cached = GLASS_CACHE.with(|cache| {
@@ -798,7 +809,14 @@ fn draw_custom_control_box(x: i32, y: i32, w: i32, h: i32, col: Color, state: Co
                     UiSkin::NeonOutlined => build_neon_outlined_image(key, dpi),
                 };
                 let mut img = built.unwrap_or_else(|| {
-                    RgbImage::new(&[bg_rgb.0, bg_rgb.1, bg_rgb.2], 1, 1, ColorDepth::Rgb8).unwrap()
+                    let alpha = if key.transparent { 0 } else { 255 };
+                    RgbImage::new(
+                        &[bg_rgb.0, bg_rgb.1, bg_rgb.2, alpha],
+                        1,
+                        1,
+                        ColorDepth::Rgba8,
+                    )
+                    .unwrap()
                 });
                 img.scale(w, h, false, true);
                 img
@@ -1173,6 +1191,9 @@ pub fn button_frame_for_skin(_skin: UiSkin) -> FrameType {
 
 /// Обновляет глобальную палитру, шрифт кода и движок отрисовки FLTK под активную тему и скин.
 pub fn apply_global_fltk_theme(cfg: &EditorStyleConfig) {
+    // Отключаем устаревшую пунктирную рамку фокуса Windows 95 (`draw_focus`) внутри `Choice`,
+    // `Button`, `CheckButton` и вкладок (ввод с клавиатуры в `TextEditor` и `Input` не затрагивается).
+    app::set_visible_focus(false);
     bind_code_font_family(cfg.font_family);
     app::set_scheme(Scheme::Gtk);
     app::set_frame_border_radius_max(match cfg.ui_skin {
@@ -1252,6 +1273,7 @@ pub fn guard_wheel_outside<W: WidgetExt + WidgetBase>(widget: &mut W) {
 /// Стилизует кнопку в соответствии с текущей темой и добавляет мягкий эффект наведения с гарантированным возвратом.
 pub fn style_button(btn: &mut Button, cfg: &EditorStyleConfig) {
     let chrome = cfg.chrome_palette();
+    btn.clear_visible_focus();
     btn.set_frame(LIQUID_GLASS_UP_BOX);
     btn.set_down_frame(LIQUID_GLASS_DOWN_BOX);
     btn.set_color(Color::from_rgb(
@@ -1330,6 +1352,7 @@ pub fn style_button(btn: &mut Button, cfg: &EditorStyleConfig) {
 pub fn style_choice(choice: &mut Choice, cfg: &EditorStyleConfig) {
     let chrome = cfg.chrome_palette();
     let fg = Color::from_rgb(chrome.text_fg.0, chrome.text_fg.1, chrome.text_fg.2);
+    choice.clear_visible_focus();
     choice.set_frame(button_frame_for_skin(cfg.ui_skin));
     choice.set_color(Color::from_rgb(
         chrome.surface_bg.0,
