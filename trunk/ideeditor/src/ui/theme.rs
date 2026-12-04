@@ -13,6 +13,7 @@ use fltk::{
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
+    ffi::OsStr,
     path::Path,
     rc::Rc,
     sync::OnceLock,
@@ -120,192 +121,100 @@ impl ControlPixel {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RoundedRectGeom {
+    cx: f32,
+    cy: f32,
+    half_w: f32,
+    half_h: f32,
+    radius: f32,
+}
+
+impl RoundedRectGeom {
+    #[inline]
+    fn sdf(self, xf: f32, yf: f32) -> f32 {
+        sdf_rounded_rect(
+            xf,
+            yf,
+            self.cx,
+            self.cy,
+            self.half_w,
+            self.half_h,
+            self.radius,
+        )
+    }
+
+    #[inline]
+    fn msaa16(self, xf: f32, yf: f32, dist: f32) -> f32 {
+        msaa16_coverage(
+            xf,
+            yf,
+            self.cx,
+            self.cy,
+            self.half_w,
+            self.half_h,
+            self.radius,
+            dist,
+        )
+    }
+}
+
+#[inline]
+fn is_dark_rgb(rgb: (u8, u8, u8)) -> bool {
+    (rgb.0 as u32 * 299 + rgb.1 as u32 * 587 + rgb.2 as u32 * 114) / 1000 < 135
+}
+
 /// Генерирует изображение капсулы «Liquid Glass» в физическом разрешении экрана (HiDPI 1:1)
 /// с 4×4 суперсэмплингом краёв (16x MSAA), диагональным преломлением и бликом Френеля.
 fn build_liquid_glass_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage> {
-    let w = key.phys_w;
-    let h = key.phys_h;
+    let (w, h) = (key.phys_w, key.phys_h);
     if w <= 2 || h <= 2 {
         return None;
     }
 
-    let (br, bg, bb) = key.bg_rgb;
-    let (cr, cg, cb) = key.fg_rgb;
-    let is_dark = (br as u32 * 299 + bg as u32 * 587 + bb as u32 * 114) / 1000 < 135;
-
+    let is_dark = is_dark_rgb(key.bg_rgb);
     let wf = w as f32;
     let hf = h as f32;
-    let pad_x = 1.2 * dpi;
-    let pad_y = 1.5 * dpi;
-    let cx = (wf - 1.0) * 0.5;
-    // При наведении капсула чуть проседает вниз, а при нажатии утапливается полностью
     let cy_offset = match key.state {
         ControlState::Normal => -0.40 * dpi,
         ControlState::Hovered => 0.25 * dpi,
         ControlState::Pressed => 0.65 * dpi,
     };
-    let cy = (hf - 1.0) * 0.5 + cy_offset;
-    let half_w = (wf * 0.5 - pad_x).max(1.0);
-    let half_h = (hf * 0.5 - pad_y).max(1.0);
-    let radius = (half_h * 0.92).clamp(4.0 * dpi, 13.0 * dpi);
-    let rim_width = 2.1 * dpi;
-    let shadow_spread = 2.4 * dpi;
+    let half_w = (wf * 0.5 - 1.2 * dpi).max(1.0);
+    let half_h = (hf * 0.5 - 1.5 * dpi).max(1.0);
+    let rect = RoundedRectGeom {
+        cx: (wf - 1.0) * 0.5,
+        cy: (hf - 1.0) * 0.5 + cy_offset,
+        half_w,
+        half_h,
+        radius: (half_h * 0.92).clamp(4.0 * dpi, 13.0 * dpi),
+    };
 
     let mut pixels = Vec::with_capacity((w * h * 4) as usize);
-
     for py in 0..h {
         let yf = py as f32;
         let v = yf / (hf - 1.0).max(1.0);
-
         for px in 0..w {
             let xf = px as f32;
             let u = xf / (wf - 1.0).max(1.0);
+            let dist = rect.sdf(xf, yf);
 
-            let dist = sdf_rounded_rect(xf, yf, cx, cy, half_w, half_h, radius);
-
-            // Мягкая внешняя тень снизу капсулы (при наведении слабее, при нажатии исчезает)
-            let shadow_dist = sdf_rounded_rect(xf, yf - 1.1 * dpi, cx, cy, half_w, half_h, radius);
-            let shadow_mul = match key.state {
-                ControlState::Normal => 1.0,
-                ControlState::Hovered => 0.45,
-                ControlState::Pressed => 0.0,
-            };
-            let shadow_alpha =
-                if shadow_mul > 0.0 && shadow_dist > -0.5 * dpi && shadow_dist < shadow_spread {
-                    ((shadow_spread - shadow_dist) / (shadow_spread + 0.5 * dpi)).powi(2)
-                        * if is_dark { 0.36 } else { 0.14 }
-                        * shadow_mul
-                } else {
-                    0.0
-                };
             let mut out = ControlPixel::new(key.bg_rgb, key.transparent);
+            let shadow_alpha = liquid_glass_shadow_alpha(rect, xf, yf, dpi, key.state, is_dark);
             out.over((0, 4, 12), shadow_alpha);
 
-            // 4x4 субпиксельное сглаживание (16x MSAA) вдоль изогнутого края капсулы
-            let coverage = if dist < -1.0 {
-                1.0
-            } else if dist > 1.0 {
-                0.0
-            } else {
-                let mut inside = 0;
-                for sy in 0..4 {
-                    let oy = yf - 0.375 + (sy as f32) * 0.25;
-                    for sx in 0..4 {
-                        let ox = xf - 0.375 + (sx as f32) * 0.25;
-                        if sdf_rounded_rect(ox, oy, cx, cy, half_w, half_h, radius) <= 0.0 {
-                            inside += 1;
-                        }
-                    }
-                }
-                inside as f32 / 16.0
-            };
-
+            let coverage = rect.msaa16(xf, yf, dist);
             if coverage > 0.0 {
-                let top_sheen = (1.0 - v * 1.45).clamp(0.0, 1.0).powf(1.35);
-                let bottom_bounce = ((v - 0.65) / 0.35).clamp(0.0, 1.0) * 0.35;
-                let diag_caustic = ((1.0 - u * 0.55) * (1.0 - v * 0.65)).clamp(0.0, 1.0);
-
-                let (mut gr, mut gg, mut gb) = if is_dark {
-                    let mix_fg = match key.state {
-                        ControlState::Normal => 0.76,
-                        ControlState::Hovered => 0.54,
-                        ControlState::Pressed => 0.38,
-                    };
-                    let base_r = mix_u8(br, cr, mix_fg);
-                    let base_g = mix_u8(bg, cg, mix_fg);
-                    let base_b = mix_u8(bb, cb, mix_fg);
-
-                    let lift = match key.state {
-                        ControlState::Normal => {
-                            top_sheen * 0.22 + diag_caustic * 0.08 + bottom_bounce * 0.10
-                        }
-                        ControlState::Hovered => top_sheen * 0.10 + bottom_bounce * 0.06,
-                        ControlState::Pressed => 0.03,
-                    };
-                    (
-                        mix_u8(base_r, 225, lift),
-                        mix_u8(base_g, 240, lift),
-                        mix_u8(base_b, 255, lift * 1.12),
-                    )
-                } else {
-                    let (wh_r, wh_g, wh_b) = match key.state {
-                        ControlState::Normal => (0.68, 0.72, 0.78),
-                        ControlState::Hovered => (0.36, 0.40, 0.48),
-                        ControlState::Pressed => (0.18, 0.22, 0.28),
-                    };
-                    let mut base_r = mix_u8(br, 255, wh_r);
-                    let mut base_g = mix_u8(bg, 255, wh_g);
-                    let mut base_b = mix_u8(bb, 255, wh_b);
-                    if key.state != ControlState::Normal {
-                        let shade = if key.state == ControlState::Hovered {
-                            0.08
-                        } else {
-                            0.15
-                        };
-                        base_r = mix_u8(base_r, 140, shade);
-                        base_g = mix_u8(base_g, 160, shade);
-                        base_b = mix_u8(base_b, 190, shade);
-                    }
-
-                    let frost = match key.state {
-                        ControlState::Normal => {
-                            top_sheen * 0.55 + diag_caustic * 0.18 + bottom_bounce * 0.16
-                        }
-                        ControlState::Hovered => top_sheen * 0.22 + bottom_bounce * 0.08,
-                        ControlState::Pressed => 0.04,
-                    };
-                    (
-                        mix_u8(base_r, 255, frost),
-                        mix_u8(base_g, 255, frost),
-                        mix_u8(base_b, 255, frost),
-                    )
-                };
-
-                // Оптический блик Френеля вдоль скруглённой кромки
-                if dist > -rim_width {
-                    let rim_band = (1.0 - (-dist / rim_width)).clamp(0.0, 1.0).powf(1.5);
-                    let nx = (xf - cx) / half_w.max(1.0);
-                    let ny = (yf - cy) / half_h.max(1.0);
-                    let lens_diag = ((-nx * 0.55 - ny * 0.85).max(0.0)
-                        + (nx * 0.55 + ny * 0.85).max(0.0) * 0.55)
-                        .clamp(0.18, 1.0);
-
-                    if is_dark {
-                        let rim_mul = match key.state {
-                            ControlState::Normal => 0.68,
-                            ControlState::Hovered => 0.50,
-                            ControlState::Pressed => 0.36,
-                        };
-                        let rim_strength = rim_band * lens_diag * rim_mul;
-                        gr = mix_u8(gr, 215, rim_strength);
-                        gg = mix_u8(gg, 238, rim_strength);
-                        gb = mix_u8(gb, 255, rim_strength);
-                    } else if dist > -dpi {
-                        let edge_mul = match key.state {
-                            ControlState::Normal => 0.42,
-                            ControlState::Hovered => 0.56,
-                            ControlState::Pressed => 0.66,
-                        };
-                        let edge_t = ((dist + 1.0 * dpi) / dpi).clamp(0.0, 1.0) * edge_mul;
-                        gr = mix_u8(gr, 130, edge_t);
-                        gg = mix_u8(gg, 160, edge_t);
-                        gb = mix_u8(gb, 200, edge_t);
-                    } else {
-                        let gleam_mul = match key.state {
-                            ControlState::Normal => 0.75,
-                            ControlState::Hovered => 0.40,
-                            ControlState::Pressed => 0.20,
-                        };
-                        let inner_gleam = rim_band * lens_diag * gleam_mul;
-                        gr = mix_u8(gr, 255, inner_gleam);
-                        gg = mix_u8(gg, 255, inner_gleam);
-                        gb = mix_u8(gb, 255, inner_gleam);
-                    }
-                }
-
-                out.over((gr, gg, gb), coverage);
+                let body = liquid_glass_body_rgb(&key, is_dark, u, v);
+                let shaded = apply_liquid_glass_fresnel_rim(
+                    body,
+                    rect,
+                    (xf, yf, dist, dpi),
+                    key.state,
+                    is_dark,
+                );
+                out.over(shaded, coverage);
             }
-
             out.append(&mut pixels);
         }
     }
@@ -313,62 +222,243 @@ fn build_liquid_glass_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage> 
     RgbImage::new(&pixels, w, h, ColorDepth::Rgba8).ok()
 }
 
+fn liquid_glass_shadow_alpha(
+    rect: RoundedRectGeom,
+    xf: f32,
+    yf: f32,
+    dpi: f32,
+    state: ControlState,
+    is_dark: bool,
+) -> f32 {
+    let shadow_mul = match state {
+        ControlState::Normal => 1.0,
+        ControlState::Hovered => 0.45,
+        ControlState::Pressed => return 0.0,
+    };
+    let shadow_spread = 2.4 * dpi;
+    let shadow_dist = rect.sdf(xf, yf - 1.1 * dpi);
+    if shadow_dist <= -0.5 * dpi || shadow_dist >= shadow_spread {
+        return 0.0;
+    }
+    let base = if is_dark { 0.36 } else { 0.14 };
+    ((shadow_spread - shadow_dist) / (shadow_spread + 0.5 * dpi)).powi(2) * base * shadow_mul
+}
+
+fn liquid_glass_body_rgb(key: &CapsuleCacheKey, is_dark: bool, u: f32, v: f32) -> (u8, u8, u8) {
+    let top_sheen = (1.0 - v * 1.45).clamp(0.0, 1.0).powf(1.35);
+    let bottom_bounce = ((v - 0.65) / 0.35).clamp(0.0, 1.0) * 0.35;
+    let diag_caustic = ((1.0 - u * 0.55) * (1.0 - v * 0.65)).clamp(0.0, 1.0);
+    if is_dark {
+        liquid_glass_dark_body(key, top_sheen, diag_caustic, bottom_bounce)
+    } else {
+        liquid_glass_light_body(key, top_sheen, diag_caustic, bottom_bounce)
+    }
+}
+
+fn liquid_glass_dark_body(
+    key: &CapsuleCacheKey,
+    top_sheen: f32,
+    diag_caustic: f32,
+    bottom_bounce: f32,
+) -> (u8, u8, u8) {
+    let (br, bg, bb) = key.bg_rgb;
+    let (cr, cg, cb) = key.fg_rgb;
+    let mix_fg = match key.state {
+        ControlState::Normal => 0.76,
+        ControlState::Hovered => 0.54,
+        ControlState::Pressed => 0.38,
+    };
+    let lift = match key.state {
+        ControlState::Normal => top_sheen * 0.22 + diag_caustic * 0.08 + bottom_bounce * 0.10,
+        ControlState::Hovered => top_sheen * 0.10 + bottom_bounce * 0.06,
+        ControlState::Pressed => 0.03,
+    };
+    (
+        mix_u8(mix_u8(br, cr, mix_fg), 225, lift),
+        mix_u8(mix_u8(bg, cg, mix_fg), 240, lift),
+        mix_u8(mix_u8(bb, cb, mix_fg), 255, lift * 1.12),
+    )
+}
+
+fn liquid_glass_light_body(
+    key: &CapsuleCacheKey,
+    top_sheen: f32,
+    diag_caustic: f32,
+    bottom_bounce: f32,
+) -> (u8, u8, u8) {
+    let (br, bg, bb) = key.bg_rgb;
+    let (wh_r, wh_g, wh_b) = match key.state {
+        ControlState::Normal => (0.68, 0.72, 0.78),
+        ControlState::Hovered => (0.36, 0.40, 0.48),
+        ControlState::Pressed => (0.18, 0.22, 0.28),
+    };
+    let mut base_r = mix_u8(br, 255, wh_r);
+    let mut base_g = mix_u8(bg, 255, wh_g);
+    let mut base_b = mix_u8(bb, 255, wh_b);
+    if key.state != ControlState::Normal {
+        let shade = if key.state == ControlState::Hovered {
+            0.08
+        } else {
+            0.15
+        };
+        base_r = mix_u8(base_r, 140, shade);
+        base_g = mix_u8(base_g, 160, shade);
+        base_b = mix_u8(base_b, 190, shade);
+    }
+    let frost = match key.state {
+        ControlState::Normal => top_sheen * 0.55 + diag_caustic * 0.18 + bottom_bounce * 0.16,
+        ControlState::Hovered => top_sheen * 0.22 + bottom_bounce * 0.08,
+        ControlState::Pressed => 0.04,
+    };
+    (
+        mix_u8(base_r, 255, frost),
+        mix_u8(base_g, 255, frost),
+        mix_u8(base_b, 255, frost),
+    )
+}
+
+fn apply_liquid_glass_fresnel_rim(
+    rgb: (u8, u8, u8),
+    rect: RoundedRectGeom,
+    pos: (f32, f32, f32, f32),
+    state: ControlState,
+    is_dark: bool,
+) -> (u8, u8, u8) {
+    let (xf, yf, dist, dpi) = pos;
+    let rim_width = 2.1 * dpi;
+    if dist <= -rim_width {
+        return rgb;
+    }
+    let rim_band = (1.0 - (-dist / rim_width)).clamp(0.0, 1.0).powf(1.5);
+    let nx = (xf - rect.cx) / rect.half_w.max(1.0);
+    let ny = (yf - rect.cy) / rect.half_h.max(1.0);
+    let lens_diag = ((-nx * 0.55 - ny * 0.85).max(0.0) + (nx * 0.55 + ny * 0.85).max(0.0) * 0.55)
+        .clamp(0.18, 1.0);
+
+    let (target, strength) = if is_dark {
+        let rim_mul = match state {
+            ControlState::Normal => 0.68,
+            ControlState::Hovered => 0.50,
+            ControlState::Pressed => 0.36,
+        };
+        ((215, 238, 255), rim_band * lens_diag * rim_mul)
+    } else if dist > -dpi {
+        let edge_mul = match state {
+            ControlState::Normal => 0.42,
+            ControlState::Hovered => 0.56,
+            ControlState::Pressed => 0.66,
+        };
+        (
+            (130, 160, 200),
+            ((dist + dpi) / dpi).clamp(0.0, 1.0) * edge_mul,
+        )
+    } else {
+        let gleam_mul = match state {
+            ControlState::Normal => 0.75,
+            ControlState::Hovered => 0.40,
+            ControlState::Pressed => 0.20,
+        };
+        ((255, 255, 255), rim_band * lens_diag * gleam_mul)
+    };
+
+    (
+        mix_u8(rgb.0, target.0, strength),
+        mix_u8(rgb.1, target.1, strength),
+        mix_u8(rgb.2, target.2, strength),
+    )
+}
+
 /// Генерирует строгий плоский HiDPI-контрол «Базовый минималистичный (IDE)» (в духе Zed / VS Code)
 /// с аккуратным радиусом 5px, матовой поверхностью и тонкой сглаженной 1px-рамкой (16x MSAA).
 fn build_basic_flat_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage> {
-    let w = key.phys_w;
-    let h = key.phys_h;
+    let (w, h) = (key.phys_w, key.phys_h);
     if w <= 2 || h <= 2 {
         return None;
     }
 
-    let (br, bg, bb) = key.bg_rgb;
-    let (cr, cg, cb) = key.fg_rgb;
-    let is_dark = (br as u32 * 299 + bg as u32 * 587 + bb as u32 * 114) / 1000 < 135;
-
+    let is_dark = is_dark_rgb(key.bg_rgb);
     let wf = w as f32;
     let hf = h as f32;
     let pad = 1.0 * dpi;
-    let cx = (wf - 1.0) * 0.5;
     let cy_shift = match key.state {
         ControlState::Normal => 0.0,
         ControlState::Hovered => 0.45 * dpi,
         ControlState::Pressed => 0.85 * dpi,
     };
-    let cy = (hf - 1.0) * 0.5 + cy_shift;
     let half_w = (wf * 0.5 - pad).max(1.0);
     let half_h = (hf * 0.5 - pad).max(1.0);
-    let radius = (5.0 * dpi).min(half_h * 0.85).max(1.5 * dpi);
+    let rect = RoundedRectGeom {
+        cx: (wf - 1.0) * 0.5,
+        cy: (hf - 1.0) * 0.5 + cy_shift,
+        half_w,
+        half_h,
+        radius: (5.0 * dpi).min(half_h * 0.85).max(1.5 * dpi),
+    };
     let border_w = (1.15 * dpi).max(1.0);
+    let surf = basic_flat_surface_rgb(&key, is_dark);
+    let bord = basic_flat_border_rgb(&key, is_dark);
 
-    let (surf_r, surf_g, surf_b) = if is_dark {
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for py in 0..h {
+        let yf = py as f32;
+        for px in 0..w {
+            let xf = px as f32;
+            let dist = rect.sdf(xf, yf);
+            let coverage = rect.msaa16(xf, yf, dist);
+
+            let mut out = ControlPixel::new(key.bg_rgb, key.transparent);
+            if coverage > 0.0 {
+                let mut rgb = surf;
+                if dist > -border_w {
+                    let bt = ((dist + border_w) / border_w).clamp(0.0, 1.0);
+                    rgb = (
+                        mix_u8(rgb.0, bord.0, bt),
+                        mix_u8(rgb.1, bord.1, bt),
+                        mix_u8(rgb.2, bord.2, bt),
+                    );
+                }
+                out.over(rgb, coverage);
+            }
+            out.append(&mut pixels);
+        }
+    }
+
+    RgbImage::new(&pixels, w, h, ColorDepth::Rgba8).ok()
+}
+
+fn basic_flat_surface_rgb(key: &CapsuleCacheKey, is_dark: bool) -> (u8, u8, u8) {
+    let (br, bg, bb) = key.bg_rgb;
+    let (cr, cg, cb) = key.fg_rgb;
+    if is_dark {
         let t = match key.state {
             ControlState::Normal => 0.88,
             ControlState::Hovered => 0.58,
             ControlState::Pressed => 0.36,
         };
-        (mix_u8(br, cr, t), mix_u8(bg, cg, t), mix_u8(bb, cb, t))
-    } else {
-        match key.state {
-            ControlState::Normal => (
-                mix_u8(cr, 255, 0.55),
-                mix_u8(cg, 255, 0.55),
-                mix_u8(cb, 255, 0.55),
-            ),
-            ControlState::Hovered => (
-                mix_u8(br, 185, 0.18),
-                mix_u8(bg, 198, 0.18),
-                mix_u8(bb, 218, 0.18),
-            ),
-            ControlState::Pressed => (
-                mix_u8(br, 150, 0.25),
-                mix_u8(bg, 165, 0.25),
-                mix_u8(bb, 190, 0.25),
-            ),
-        }
-    };
+        return (mix_u8(br, cr, t), mix_u8(bg, cg, t), mix_u8(bb, cb, t));
+    }
+    match key.state {
+        ControlState::Normal => (
+            mix_u8(cr, 255, 0.55),
+            mix_u8(cg, 255, 0.55),
+            mix_u8(cb, 255, 0.55),
+        ),
+        ControlState::Hovered => (
+            mix_u8(br, 185, 0.18),
+            mix_u8(bg, 198, 0.18),
+            mix_u8(bb, 218, 0.18),
+        ),
+        ControlState::Pressed => (
+            mix_u8(br, 150, 0.25),
+            mix_u8(bg, 165, 0.25),
+            mix_u8(bb, 190, 0.25),
+        ),
+    }
+}
 
-    let (bord_r, bord_g, bord_b) = if is_dark {
+fn basic_flat_border_rgb(key: &CapsuleCacheKey, is_dark: bool) -> (u8, u8, u8) {
+    let (br, bg, bb) = key.bg_rgb;
+    if is_dark {
         let add = match key.state {
             ControlState::Normal => 44,
             ControlState::Hovered => 58,
@@ -390,52 +480,7 @@ fn build_basic_flat_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage> {
             bg.saturating_sub(sub.saturating_sub(6)),
             bb.saturating_sub(sub.saturating_sub(14)),
         )
-    };
-
-    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
-
-    for py in 0..h {
-        let yf = py as f32;
-        for px in 0..w {
-            let xf = px as f32;
-            let dist = sdf_rounded_rect(xf, yf, cx, cy, half_w, half_h, radius);
-
-            let coverage = if dist < -1.0 {
-                1.0
-            } else if dist > 1.0 {
-                0.0
-            } else {
-                let mut inside = 0;
-                for sy in 0..4 {
-                    let oy = yf - 0.375 + (sy as f32) * 0.25;
-                    for sx in 0..4 {
-                        let ox = xf - 0.375 + (sx as f32) * 0.25;
-                        if sdf_rounded_rect(ox, oy, cx, cy, half_w, half_h, radius) <= 0.0 {
-                            inside += 1;
-                        }
-                    }
-                }
-                inside as f32 / 16.0
-            };
-
-            let mut out = ControlPixel::new(key.bg_rgb, key.transparent);
-
-            if coverage > 0.0 {
-                let (mut ir, mut ig, mut ib) = (surf_r, surf_g, surf_b);
-                if dist > -border_w {
-                    let bt = ((dist + border_w) / border_w).clamp(0.0, 1.0);
-                    ir = mix_u8(ir, bord_r, bt);
-                    ig = mix_u8(ig, bord_g, bt);
-                    ib = mix_u8(ib, bord_b, bt);
-                }
-                out.over((ir, ig, ib), coverage);
-            }
-
-            out.append(&mut pixels);
-        }
     }
-
-    RgbImage::new(&pixels, w, h, ColorDepth::Rgba8).ok()
 }
 
 #[inline]
@@ -476,136 +521,142 @@ fn build_tactile_matte_image(key: CapsuleCacheKey, dpi: f32) -> Option<RgbImage>
         return None;
     }
 
-    let (br, bg, bb) = key.bg_rgb;
-    let (cr, cg, cb) = key.fg_rgb;
-    let is_dark = (br as u32 * 299 + bg as u32 * 587 + bb as u32 * 114) / 1000 < 135;
-
+    let is_dark = is_dark_rgb(key.bg_rgb);
     let wf = w as f32;
     let hf = h as f32;
-    let pad_x = 1.1 * dpi;
-    let pad_y = 1.2 * dpi;
-    let cx = (wf - 1.0) * 0.5;
     let cy_shift = match key.state {
         ControlState::Normal => -0.35 * dpi,
         ControlState::Hovered => 0.15 * dpi,
         ControlState::Pressed => 0.85 * dpi,
     };
-    let cy = (hf - 1.0) * 0.5 + cy_shift;
-    let half_w = (wf * 0.5 - pad_x).max(1.0);
-    let half_h = (hf * 0.5 - pad_y).max(1.0);
-    let radius = (7.0 * dpi).min(half_h * 0.88).max(2.0 * dpi);
+    let half_w = (wf * 0.5 - 1.1 * dpi).max(1.0);
+    let half_h = (hf * 0.5 - 1.2 * dpi).max(1.0);
+    let rect = RoundedRectGeom {
+        cx: (wf - 1.0) * 0.5,
+        cy: (hf - 1.0) * 0.5 + cy_shift,
+        half_w,
+        half_h,
+        radius: (7.0 * dpi).min(half_h * 0.88).max(2.0 * dpi),
+    };
     let border_w = (1.15 * dpi).max(1.0);
     let lip_h = match key.state {
         ControlState::Normal => 2.1 * dpi,
         ControlState::Hovered => 1.1 * dpi,
         ControlState::Pressed => 0.0,
     };
-
-    let (face_r, face_g, face_b) = match key.state {
-        ControlState::Normal => (cr, cg, cb),
-        ControlState::Hovered => {
-            if is_dark {
-                (
-                    mix_u8(cr, key.neon_rgb.0, 0.14).saturating_add(8),
-                    mix_u8(cg, key.neon_rgb.1, 0.14).saturating_add(8),
-                    mix_u8(cb, key.neon_rgb.2, 0.14).saturating_add(8),
-                )
-            } else {
-                (
-                    mix_u8(cr, key.neon_rgb.0, 0.10).saturating_sub(6),
-                    mix_u8(cg, key.neon_rgb.1, 0.10).saturating_sub(6),
-                    mix_u8(cb, key.neon_rgb.2, 0.10).saturating_sub(6),
-                )
-            }
-        }
-        ControlState::Pressed => {
-            if is_dark {
-                (
-                    cr.saturating_sub(10),
-                    cg.saturating_sub(10),
-                    cb.saturating_sub(10),
-                )
-            } else {
-                (
-                    cr.saturating_sub(18),
-                    cg.saturating_sub(16),
-                    cb.saturating_sub(14),
-                )
-            }
-        }
-    };
-
-    let lip_col = if is_dark {
-        (
-            key.border_rgb.0.saturating_sub(28),
-            key.border_rgb.1.saturating_sub(28),
-            key.border_rgb.2.saturating_sub(28),
-        )
-    } else {
-        (
-            key.border_rgb.0.saturating_sub(26),
-            key.border_rgb.1.saturating_sub(24),
-            key.border_rgb.2.saturating_sub(20),
-        )
-    };
+    let face = tactile_matte_face_rgb(&key, is_dark);
+    let lip_col = tactile_matte_lip_rgb(key.border_rgb, is_dark);
 
     let mut pixels = Vec::with_capacity((w * h * 4) as usize);
-
     for py in 0..h {
         let yf = py as f32;
-        let v = ((yf - (cy - half_h)) / (2.0 * half_h).max(1.0)).clamp(0.0, 1.0);
+        let v = ((yf - (rect.cy - half_h)) / (2.0 * half_h).max(1.0)).clamp(0.0, 1.0);
         for px in 0..w {
             let xf = px as f32;
             let mut out = ControlPixel::new(key.bg_rgb, key.transparent);
 
-            // Нижняя тактильная кромка кейкапа
             if lip_h > 0.0 {
-                let lip_dist = sdf_rounded_rect(xf, yf - lip_h, cx, cy, half_w, half_h, radius);
-                let lip_cov =
-                    msaa16_coverage(xf, yf - lip_h, cx, cy, half_w, half_h, radius, lip_dist);
+                let lip_dist = rect.sdf(xf, yf - lip_h);
+                let lip_cov = rect.msaa16(xf, yf - lip_h, lip_dist);
                 if lip_cov > 0.0 {
                     out.over(lip_col, lip_cov);
                 }
             }
 
-            let dist = sdf_rounded_rect(xf, yf, cx, cy, half_w, half_h, radius);
-            let cov = msaa16_coverage(xf, yf, cx, cy, half_w, half_h, radius, dist);
+            let dist = rect.sdf(xf, yf);
+            let cov = rect.msaa16(xf, yf, dist);
             if cov > 0.0 {
-                let (mut ir, mut ig, mut ib) = if key.state == ControlState::Pressed {
-                    let inset = (1.0 - v * 2.2).clamp(0.0, 1.0) * 0.18;
-                    (
-                        mix_u8(face_r, 0, inset),
-                        mix_u8(face_g, 0, inset),
-                        mix_u8(face_b, 0, inset),
-                    )
-                } else {
-                    let top_warmth = (1.0 - v).powf(1.2) * if is_dark { 0.09 } else { 0.35 };
-                    let bot_shade = v.powf(1.4) * if is_dark { 0.12 } else { 0.06 };
-                    let r1 = mix_u8(face_r, 255, top_warmth);
-                    let g1 = mix_u8(face_g, 252, top_warmth);
-                    let b1 = mix_u8(face_b, 246, top_warmth);
-                    (
-                        mix_u8(r1, 0, bot_shade),
-                        mix_u8(g1, 0, bot_shade),
-                        mix_u8(b1, 0, bot_shade),
-                    )
-                };
-
-                if dist > -border_w {
-                    let bt = ((dist + border_w) / border_w).clamp(0.0, 1.0) * 0.85;
-                    ir = mix_u8(ir, key.border_rgb.0, bt);
-                    ig = mix_u8(ig, key.border_rgb.1, bt);
-                    ib = mix_u8(ib, key.border_rgb.2, bt);
-                }
-
-                out.over((ir, ig, ib), cov);
+                let shaded = shade_tactile_matte_face(
+                    face,
+                    key.border_rgb,
+                    key.state,
+                    is_dark,
+                    (v, dist, border_w),
+                );
+                out.over(shaded, cov);
             }
-
             out.append(&mut pixels);
         }
     }
 
     RgbImage::new(&pixels, w, h, ColorDepth::Rgba8).ok()
+}
+
+fn tactile_matte_face_rgb(key: &CapsuleCacheKey, is_dark: bool) -> (u8, u8, u8) {
+    let (cr, cg, cb) = key.fg_rgb;
+    match key.state {
+        ControlState::Normal => (cr, cg, cb),
+        ControlState::Hovered if is_dark => (
+            mix_u8(cr, key.neon_rgb.0, 0.14).saturating_add(8),
+            mix_u8(cg, key.neon_rgb.1, 0.14).saturating_add(8),
+            mix_u8(cb, key.neon_rgb.2, 0.14).saturating_add(8),
+        ),
+        ControlState::Hovered => (
+            mix_u8(cr, key.neon_rgb.0, 0.10).saturating_sub(6),
+            mix_u8(cg, key.neon_rgb.1, 0.10).saturating_sub(6),
+            mix_u8(cb, key.neon_rgb.2, 0.10).saturating_sub(6),
+        ),
+        ControlState::Pressed if is_dark => (
+            cr.saturating_sub(10),
+            cg.saturating_sub(10),
+            cb.saturating_sub(10),
+        ),
+        ControlState::Pressed => (
+            cr.saturating_sub(18),
+            cg.saturating_sub(16),
+            cb.saturating_sub(14),
+        ),
+    }
+}
+
+fn tactile_matte_lip_rgb(border_rgb: (u8, u8, u8), is_dark: bool) -> (u8, u8, u8) {
+    if is_dark {
+        (
+            border_rgb.0.saturating_sub(28),
+            border_rgb.1.saturating_sub(28),
+            border_rgb.2.saturating_sub(28),
+        )
+    } else {
+        (
+            border_rgb.0.saturating_sub(26),
+            border_rgb.1.saturating_sub(24),
+            border_rgb.2.saturating_sub(20),
+        )
+    }
+}
+
+fn shade_tactile_matte_face(
+    face: (u8, u8, u8),
+    border_rgb: (u8, u8, u8),
+    state: ControlState,
+    is_dark: bool,
+    params: (f32, f32, f32),
+) -> (u8, u8, u8) {
+    let (v, dist, border_w) = params;
+    let (mut ir, mut ig, mut ib) = if state == ControlState::Pressed {
+        let inset = (1.0 - v * 2.2).clamp(0.0, 1.0) * 0.18;
+        (
+            mix_u8(face.0, 0, inset),
+            mix_u8(face.1, 0, inset),
+            mix_u8(face.2, 0, inset),
+        )
+    } else {
+        let top_warmth = (1.0 - v).powf(1.2) * if is_dark { 0.09 } else { 0.35 };
+        let bot_shade = v.powf(1.4) * if is_dark { 0.12 } else { 0.06 };
+        (
+            mix_u8(mix_u8(face.0, 255, top_warmth), 0, bot_shade),
+            mix_u8(mix_u8(face.1, 252, top_warmth), 0, bot_shade),
+            mix_u8(mix_u8(face.2, 246, top_warmth), 0, bot_shade),
+        )
+    };
+
+    if dist > -border_w {
+        let bt = ((dist + border_w) / border_w).clamp(0.0, 1.0) * 0.85;
+        ir = mix_u8(ir, border_rgb.0, bt);
+        ig = mix_u8(ig, border_rgb.1, bt);
+        ib = mix_u8(ib, border_rgb.2, bt);
+    }
+    (ir, ig, ib)
 }
 
 /// Генерирует скин «Zed / TUI Sharp» — острые углы 2px, чистая плоская заливка и акцентная полоска.
@@ -777,10 +828,10 @@ fn draw_custom_control_box(x: i32, y: i32, w: i32, h: i32, col: Color, state: Co
     let dpi = app::screen_scale(0).clamp(1.0, 4.0);
     let phys_w = ((w as f32) * dpi).round().max(3.0) as i32;
     let phys_h = ((h as f32) * dpi).round().max(3.0) as i32;
-    let skin = CURRENT_UI_SKIN.with(|s| s.get());
-    let bg_rgb = CURRENT_PANEL_BG.with(|c| c.get());
-    let border_rgb = CURRENT_BORDER_RGB.with(|c| c.get());
-    let neon_rgb = CURRENT_NEON_RGB.with(|c| c.get());
+    let skin = CURRENT_UI_SKIN.with(Cell::get);
+    let bg_rgb = CURRENT_PANEL_BG.with(Cell::get);
+    let border_rgb = CURRENT_BORDER_RGB.with(Cell::get);
+    let neon_rgb = CURRENT_NEON_RGB.with(Cell::get);
 
     let key = CapsuleCacheKey {
         skin,
@@ -870,9 +921,8 @@ fn installed_font_set() -> &'static HashSet<String> {
                 let p = entry.path();
                 let is_font = p
                     .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf"))
-                    .unwrap_or(false);
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf"));
                 if is_font && let Ok(loaded_name) = Font::load_font(&p) {
                     set.insert(loaded_name.trim().to_lowercase());
                 }
@@ -1024,8 +1074,8 @@ pub fn draw_glass_bar_background(
     if w <= 0 || h <= 0 {
         return;
     }
-    let border_rgb = CURRENT_BORDER_RGB.with(|c| c.get());
-    let neon_rgb = CURRENT_NEON_RGB.with(|c| c.get());
+    let border_rgb = CURRENT_BORDER_RGB.with(Cell::get);
+    let neon_rgb = CURRENT_NEON_RGB.with(Cell::get);
 
     match skin {
         UiSkin::BasicFlat | UiSkin::ZedSharp => {
@@ -1293,59 +1343,64 @@ pub fn style_button(btn: &mut Button, cfg: &EditorStyleConfig) {
     ));
 
     let watch_running = Rc::new(Cell::new(false));
-    btn.handle(move |b, ev| match ev {
+    btn.handle(move |b, ev| handle_styled_button_event(b, ev, &watch_running));
+}
+
+fn handle_styled_button_event(b: &mut Button, ev: Event, watch_running: &Rc<Cell<bool>>) -> bool {
+    match ev {
         Event::Enter | Event::Move => {
             if b.frame() != LIQUID_GLASS_HOVER_BOX {
                 b.set_frame(LIQUID_GLASS_HOVER_BOX);
                 b.redraw();
             }
-            if !watch_running.get() {
-                watch_running.set(true);
-                let flag = Rc::clone(&watch_running);
+            if !watch_running.replace(true) {
+                let flag = Rc::clone(watch_running);
                 let mut btn_w = b.clone();
                 app::add_timeout3(0.06, move |handle| {
-                    let Some(top_win) = btn_w.top_window() else {
-                        btn_w.set_frame(LIQUID_GLASS_UP_BOX);
-                        flag.set(false);
-                        return;
-                    };
-                    if !top_win.shown() || !btn_w.visible_r() {
-                        if btn_w.frame() != LIQUID_GLASS_UP_BOX {
-                            btn_w.set_frame(LIQUID_GLASS_UP_BOX);
-                            btn_w.redraw();
-                        }
-                        flag.set(false);
-                        return;
-                    }
-                    let (mx_root, my_root) = app::get_mouse();
-                    let mx = mx_root - top_win.x();
-                    let my = my_root - top_win.y();
-                    let inside = mx >= btn_w.x()
-                        && mx < btn_w.x() + btn_w.w()
-                        && my >= btn_w.y()
-                        && my < btn_w.y() + btn_w.h();
-                    if !inside {
-                        if btn_w.frame() != LIQUID_GLASS_UP_BOX {
-                            btn_w.set_frame(LIQUID_GLASS_UP_BOX);
-                            btn_w.redraw();
-                        }
-                        flag.set(false);
-                    } else {
-                        app::repeat_timeout3(0.06, handle);
-                    }
+                    poll_button_hover_watchdog(&mut btn_w, &flag, handle);
                 });
             }
             true
         }
         Event::Leave | Event::Released | Event::Unfocus | Event::Deactivate | Event::Hide => {
-            if b.frame() != LIQUID_GLASS_UP_BOX {
-                b.set_frame(LIQUID_GLASS_UP_BOX);
-                b.redraw();
-            }
+            reset_styled_button_frame(b);
             true
         }
         _ => false,
-    });
+    }
+}
+
+fn reset_styled_button_frame(btn: &mut Button) {
+    if btn.frame() != LIQUID_GLASS_UP_BOX {
+        btn.set_frame(LIQUID_GLASS_UP_BOX);
+        btn.redraw();
+    }
+}
+
+fn poll_button_hover_watchdog(btn_w: &mut Button, flag: &Cell<bool>, handle: app::TimeoutHandle) {
+    let Some(top_win) = btn_w.top_window() else {
+        btn_w.set_frame(LIQUID_GLASS_UP_BOX);
+        flag.set(false);
+        return;
+    };
+    if !top_win.shown() || !btn_w.visible_r() {
+        reset_styled_button_frame(btn_w);
+        flag.set(false);
+        return;
+    }
+    let (mx_root, my_root) = app::get_mouse();
+    let mx = mx_root - top_win.x();
+    let my = my_root - top_win.y();
+    let inside = mx >= btn_w.x()
+        && mx < btn_w.x() + btn_w.w()
+        && my >= btn_w.y()
+        && my < btn_w.y() + btn_w.h();
+    if inside {
+        app::repeat_timeout3(0.06, handle);
+    } else {
+        reset_styled_button_frame(btn_w);
+        flag.set(false);
+    }
 }
 
 /// Стилизует выпадающий список `Choice` под активную палитру и UI-скин.
@@ -1388,19 +1443,59 @@ fn build_hidpi_slider_track(
     let hf = phys_h as f32;
     let cy = (hf - 1.0) * 0.5;
     let knob_r = (7.2 * dpi).min(hf * 0.44);
-    let knob_r_sq = knob_r * knob_r;
 
     let margin_x = knob_r + 1.5 * dpi;
     let track_x0 = margin_x;
     let track_x1 = (wf - margin_x).max(track_x0 + 2.0);
-    let track_cx = (track_x0 + track_x1) * 0.5;
-    let track_half_w = (track_x1 - track_x0) * 0.5;
     let track_half_h = (3.0 * dpi).max(1.5);
-    let track_r = track_half_h;
-
+    let track_rect = RoundedRectGeom {
+        cx: (track_x0 + track_x1) * 0.5,
+        cy,
+        half_w: (track_x1 - track_x0) * 0.5,
+        half_h: track_half_h,
+        radius: track_half_h,
+    };
     let thumb_x = track_x0 + ratio.clamp(0.0, 1.0) * (track_x1 - track_x0);
+    let groove_col = slider_groove_rgb(panel_rgb, is_dark);
 
-    let groove_col = if is_dark {
+    let mut pixels = Vec::with_capacity((phys_w * phys_h * 3) as usize);
+    for py in 0..phys_h {
+        let yf = py as f32;
+        for px in 0..phys_w {
+            let xf = px as f32;
+            let mut out = blend_slider_track_pixel(
+                panel_rgb,
+                track_rect,
+                (xf, yf, thumb_x),
+                active_col,
+                groove_col,
+            );
+            out = blend_slider_knob_shadow(
+                out,
+                (xf - thumb_x, yf - (cy + 1.1 * dpi)),
+                knob_r,
+                dpi,
+                is_dark,
+            );
+            out = blend_slider_knob_pixel(
+                out,
+                (xf - thumb_x, yf - cy, knob_r, dpi),
+                active_col,
+                is_dark,
+                skin,
+            );
+
+            pixels.push(out.0);
+            pixels.push(out.1);
+            pixels.push(out.2);
+        }
+    }
+
+    RgbImage::new(&pixels, phys_w, phys_h, ColorDepth::Rgb8).ok()
+}
+
+fn slider_groove_rgb(panel_rgb: (u8, u8, u8), is_dark: bool) -> (u8, u8, u8) {
+    if is_dark {
         (
             panel_rgb.0.saturating_add(22),
             panel_rgb.1.saturating_add(26),
@@ -1412,129 +1507,110 @@ fn build_hidpi_slider_track(
             panel_rgb.1.saturating_sub(18),
             panel_rgb.2.saturating_sub(10),
         )
+    }
+}
+
+fn blend_slider_track_pixel(
+    bg: (u8, u8, u8),
+    track_rect: RoundedRectGeom,
+    pos: (f32, f32, f32),
+    active_col: (u8, u8, u8),
+    groove_col: (u8, u8, u8),
+) -> (u8, u8, u8) {
+    let (xf, yf, thumb_x) = pos;
+    let t_dist = track_rect.sdf(xf, yf);
+    if t_dist >= 1.0 {
+        return bg;
+    }
+    let cov = track_rect.msaa16(xf, yf, t_dist);
+    let fill = if xf <= thumb_x {
+        active_col
+    } else {
+        groove_col
     };
+    (
+        mix_u8(bg.0, fill.0, cov),
+        mix_u8(bg.1, fill.1, cov),
+        mix_u8(bg.2, fill.2, cov),
+    )
+}
 
-    let mut pixels = Vec::with_capacity((phys_w * phys_h * 3) as usize);
+fn blend_slider_knob_shadow(
+    out: (u8, u8, u8),
+    delta: (f32, f32),
+    knob_r: f32,
+    dpi: f32,
+    is_dark: bool,
+) -> (u8, u8, u8) {
+    let (sh_dx, sh_dy) = delta;
+    let sh_dist = (sh_dx * sh_dx + sh_dy * sh_dy).sqrt() - knob_r;
+    if sh_dist <= -0.5 * dpi || sh_dist >= 2.2 * dpi {
+        return out;
+    }
+    let sh_a = ((2.2 * dpi - sh_dist) / (2.7 * dpi)).powi(2) * if is_dark { 0.38 } else { 0.18 };
+    (
+        mix_u8(out.0, 0, sh_a),
+        mix_u8(out.1, 4, sh_a),
+        mix_u8(out.2, 12, sh_a),
+    )
+}
 
-    for py in 0..phys_h {
-        let yf = py as f32;
-        for px in 0..phys_w {
-            let xf = px as f32;
-            let mut out = panel_rgb;
-
-            // 1. Скруглённая горизонтальная дорожка ползунка (6px высотой)
-            let t_dist =
-                sdf_rounded_rect(xf, yf, track_cx, cy, track_half_w, track_half_h, track_r);
-            if t_dist < 1.0 {
-                let cov = if t_dist < -1.0 {
-                    1.0
-                } else {
-                    let mut ins = 0;
-                    for sy in 0..4 {
-                        let oy = yf - 0.375 + (sy as f32) * 0.25;
-                        for sx in 0..4 {
-                            let ox = xf - 0.375 + (sx as f32) * 0.25;
-                            if sdf_rounded_rect(
-                                ox,
-                                oy,
-                                track_cx,
-                                cy,
-                                track_half_w,
-                                track_half_h,
-                                track_r,
-                            ) <= 0.0
-                            {
-                                ins += 1;
-                            }
-                        }
-                    }
-                    ins as f32 / 16.0
-                };
-                let fill = if xf <= thumb_x {
-                    active_col
-                } else {
-                    groove_col
-                };
-                out = (
-                    mix_u8(out.0, fill.0, cov),
-                    mix_u8(out.1, fill.1, cov),
-                    mix_u8(out.2, fill.2, cov),
-                );
+fn msaa16_circle_coverage(dx: f32, dy: f32, r_sq: f32, dist: f32) -> f32 {
+    if dist < -1.1 {
+        return 1.0;
+    }
+    let mut ins = 0;
+    for sy in 0..4 {
+        let oy = dy - 0.375 + (sy as f32) * 0.25;
+        for sx in 0..4 {
+            let ox = dx - 0.375 + (sx as f32) * 0.25;
+            if ox * ox + oy * oy <= r_sq {
+                ins += 1;
             }
-
-            // 2. Мягкая тень под круглым бегунком
-            let sh_dx = xf - thumb_x;
-            let sh_dy = yf - (cy + 1.1 * dpi);
-            let sh_dist = (sh_dx * sh_dx + sh_dy * sh_dy).sqrt() - knob_r;
-            if sh_dist > -0.5 * dpi && sh_dist < 2.2 * dpi {
-                let sh_a = ((2.2 * dpi - sh_dist) / (2.7 * dpi)).powi(2)
-                    * if is_dark { 0.38 } else { 0.18 };
-                out = (
-                    mix_u8(out.0, 0, sh_a),
-                    mix_u8(out.1, 4, sh_a),
-                    mix_u8(out.2, 12, sh_a),
-                );
-            }
-
-            // 3. Круглый HiDPI-бегунок (16x MSAA)
-            let dx = xf - thumb_x;
-            let dy = yf - cy;
-            let k_dist = (dx * dx + dy * dy).sqrt() - knob_r;
-            if k_dist < 1.1 {
-                let cov = if k_dist < -1.1 {
-                    1.0
-                } else {
-                    let mut ins = 0;
-                    for sy in 0..4 {
-                        let oy = dy - 0.375 + (sy as f32) * 0.25;
-                        for sx in 0..4 {
-                            let ox = dx - 0.375 + (sx as f32) * 0.25;
-                            if ox * ox + oy * oy <= knob_r_sq {
-                                ins += 1;
-                            }
-                        }
-                    }
-                    ins as f32 / 16.0
-                };
-
-                if cov > 0.0 {
-                    let (mut kr, mut kg, mut kb) = if is_dark {
-                        (232, 240, 252)
-                    } else {
-                        (255, 255, 255)
-                    };
-
-                    if skin == UiSkin::LiquidGlass {
-                        let spec = ((-dy / knob_r) * 0.6 + 0.3).clamp(0.0, 1.0).powi(2) * 0.25;
-                        kr = mix_u8(kr, 255, spec);
-                        kg = mix_u8(kg, 255, spec);
-                        kb = mix_u8(kb, 255, spec);
-                    }
-
-                    // Тонкая контрастная кромка бегунка
-                    if k_dist > -1.1 * dpi {
-                        let rim_t = ((k_dist + 1.1 * dpi) / (1.1 * dpi)).clamp(0.0, 1.0) * 0.55;
-                        let rim_col = if is_dark { active_col } else { (130, 155, 195) };
-                        kr = mix_u8(kr, rim_col.0, rim_t);
-                        kg = mix_u8(kg, rim_col.1, rim_t);
-                        kb = mix_u8(kb, rim_col.2, rim_t);
-                    }
-
-                    out = (
-                        mix_u8(out.0, kr, cov),
-                        mix_u8(out.1, kg, cov),
-                        mix_u8(out.2, kb, cov),
-                    );
-                }
-            }
-
-            pixels.push(out.0);
-            pixels.push(out.1);
-            pixels.push(out.2);
         }
     }
+    ins as f32 / 16.0
+}
 
-    RgbImage::new(&pixels, phys_w, phys_h, ColorDepth::Rgb8).ok()
+fn blend_slider_knob_pixel(
+    out: (u8, u8, u8),
+    pos: (f32, f32, f32, f32),
+    active_col: (u8, u8, u8),
+    is_dark: bool,
+    skin: UiSkin,
+) -> (u8, u8, u8) {
+    let (dx, dy, knob_r, dpi) = pos;
+    let k_dist = (dx * dx + dy * dy).sqrt() - knob_r;
+    if k_dist >= 1.1 {
+        return out;
+    }
+    let cov = msaa16_circle_coverage(dx, dy, knob_r * knob_r, k_dist);
+    if cov <= 0.0 {
+        return out;
+    }
+    let (mut kr, mut kg, mut kb) = if is_dark {
+        (232, 240, 252)
+    } else {
+        (255, 255, 255)
+    };
+    if skin == UiSkin::LiquidGlass {
+        let spec = ((-dy / knob_r) * 0.6 + 0.3).clamp(0.0, 1.0).powi(2) * 0.25;
+        kr = mix_u8(kr, 255, spec);
+        kg = mix_u8(kg, 255, spec);
+        kb = mix_u8(kb, 255, spec);
+    }
+    if k_dist > -1.1 * dpi {
+        let rim_t = ((k_dist + 1.1 * dpi) / (1.1 * dpi)).clamp(0.0, 1.0) * 0.55;
+        let rim_col = if is_dark { active_col } else { (130, 155, 195) };
+        kr = mix_u8(kr, rim_col.0, rim_t);
+        kg = mix_u8(kg, rim_col.1, rim_t);
+        kb = mix_u8(kb, rim_col.2, rim_t);
+    }
+    (
+        mix_u8(out.0, kr, cov),
+        mix_u8(out.1, kg, cov),
+        mix_u8(out.2, kb, cov),
+    )
 }
 
 /// Стилизует ползунок `HorValueSlider` с собственной чистой HiDPI-отрисовкой бегунка и шкалы.

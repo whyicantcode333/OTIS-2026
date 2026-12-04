@@ -1,73 +1,73 @@
 {
-  "ui_skin": "TactileMatte",
+  "ui_skin": "ZedSharp",
   "window_controls": "MinimalGlyphs",
   "cursor_shape": "Line",
   "highlight_active_line": true,
   "highlight_matching_brackets": true,
   "column_ruler": "Col100",
   "font_family": "ZedCascadia",
-  "font_size": 16,
+  "font_size": 14,
   "background_rgb": [
-    26,
-    31,
-    36
+    11,
+    15,
+    12
   ],
   "gutter_bg_rgb": [
-    23,
-    28,
-    33
+    8,
+    12,
+    8
   ],
   "gutter_fg_rgb": [
-    137,
-    160,
-    161
+    92,
+    114,
+    84
   ],
   "token_rules": [
     {
       "rgb": [
-        222,
-        232,
-        242
+        231,
+        242,
+        226
       ],
       "weight": "Regular"
     },
     {
       "rgb": [
-        102,
-        243,
-        211
+        118,
+        185,
+        0
       ],
       "weight": "Bold"
     },
     {
       "rgb": [
-        245,
-        193,
+        118,
+        214,
         255
       ],
       "weight": "Bold"
     },
     {
       "rgb": [
-        188,
-        228,
-        152
+        166,
+        226,
+        46
       ],
       "weight": "Regular"
     },
     {
       "rgb": [
-        168,
-        222,
-        255
+        255,
+        209,
+        102
       ],
       "weight": "Regular"
     },
     {
       "rgb": [
-        141,
-        198,
-        182
+        111,
+        128,
+        106
       ],
       "weight": "Italic"
     }

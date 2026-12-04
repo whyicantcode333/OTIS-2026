@@ -137,7 +137,7 @@ impl CustomTitleBar {
         cfg: &EditorStyleConfig,
         allow_maximize: bool,
         ide_sender: Option<app::Sender<AppMsg>>,
-        mut on_close: C,
+        on_close: C,
         build_extra_left: F,
     ) -> Self
     where
@@ -205,490 +205,25 @@ impl CustomTitleBar {
 
         bar.end();
 
-        // ВАЖНО: при перерисовке фона шапки принудительно отрисовываем КАЖДЫЙ дочерний виджет (`draw_child`),
-        // чтобы при частичном обновлении (`Damage::Child`) соседние элементы никогда не затирались фоном!
-        {
-            let st = Rc::clone(&state);
-            bar.draw(move |b| {
-                let (panel_rgb, is_dark, ui_skin) = {
-                    let s = st.borrow();
-                    (s.panel_rgb, s.is_dark, s.ui_skin)
-                };
-                draw_glass_bar_background(
-                    b.x(),
-                    b.y(),
-                    b.w(),
-                    b.h(),
-                    panel_rgb,
-                    is_dark,
-                    ui_skin,
-                    true,
-                );
-                if b.w() > 0 && b.h() > 1 {
-                    // The bottom separator belongs to the bar, not its children.
-                    draw::push_clip(b.x(), b.y(), b.w(), b.h() - 1);
-                    with_transparent_controls(|| {
-                        for idx in 0..b.children() {
-                            if let Some(mut child) = b.child(idx) {
-                                b.draw_child(&mut child);
-                            }
-                        }
-                    });
-                    draw::pop_clip();
-                }
-            });
-        }
-
-        // Отрисовка 3 цветных точек в физическом HiDPI-разрешении монитора с кэшированием состояний наведения
-        {
-            let st = Rc::clone(&state);
-            let win_dpi = win.clone();
-            dots_widget.draw(move |w| {
-                let dpi = win_dpi.pixels_per_unit().clamp(1.0, 4.0);
-                let phys_w = ((w.w() as f32) * dpi).round().max(4.0) as i32;
-                let phys_h = ((w.h() as f32) * dpi).round().max(4.0) as i32;
-
-                let mut s = st.borrow_mut();
-                if s.dots_cache.len() > 24 {
-                    s.dots_cache.clear();
-                }
-
-                let key = DotsCacheKey {
-                    phys_w,
-                    phys_h,
-                    panel_rgb: s.panel_rgb,
-                    text_rgb: s.text_rgb,
-                    muted_rgb: s.muted_rgb,
-                    is_dark: s.is_dark,
-                    controls_style: s.controls_style,
-                    hovered_dot: s.hovered_dot,
-                    pressed_dot: s.pressed_dot,
-                };
-
-                if !s.dots_cache.contains_key(&key)
-                    && let Some(mut img) = build_hidpi_traffic_lights(key, dpi, allow_maximize)
-                {
-                    img.scale(w.w(), w.h(), false, true);
-                    s.dots_cache.insert(key, img);
-                }
-
-                if let Some(img) = s.dots_cache.get_mut(&key) {
-                    img.draw(w.x(), w.y(), w.w(), w.h());
-                }
-            });
-        }
-
-        // Интерактивное наведение (затемнение + лёгкое вдавливание) и клик по 3 точкам
-        {
-            let st = Rc::clone(&state);
-            let mut win_ctrl = win.clone();
-            dots_widget.handle(move |w, ev| {
-                let active_hit = |mx: i32, my: i32| {
-                    hit_test_dot(w.x(), w.y(), w.h(), mx, my)
-                        .filter(|&idx| idx < 2 || allow_maximize)
-                };
-
-                // Запускает лёгкий таймер проверки реальной позиции курсора ОС (`app::get_mouse`),
-                // чтобы эффект наведения гарантированно снимался при уходе мыши за край безрамочного окна,
-                // при сворачивании, разворачивании или открытии диалогов.
-                let ensure_hover_watchdog =
-                    |st_ref: &Rc<RefCell<HeaderThemeState>>, wid: &Widget, win_ref: &Window| {
-                        let should_start = {
-                            let mut s = st_ref.borrow_mut();
-                            if s.hovered_dot.is_some() && !s.watch_active {
-                                s.watch_active = true;
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if should_start {
-                            let st_w = Rc::clone(st_ref);
-                            let mut wid_w = wid.clone();
-                            let win_w = win_ref.clone();
-                            app::add_timeout3(0.05, move |handle| {
-                                let mut s = st_w.borrow_mut();
-                                let widget_alive = !wid_w.was_deleted();
-                                if !widget_alive || win_w.was_deleted() || !win_w.shown() {
-                                    s.hovered_dot = None;
-                                    s.pressed_dot = None;
-                                    s.watch_active = false;
-                                    drop(s);
-                                    if widget_alive {
-                                        wid_w.redraw();
-                                    }
-                                    return;
-                                }
-                                if s.pressed_dot.is_some() {
-                                    app::repeat_timeout3(0.05, handle);
-                                    return;
-                                }
-                                let (mx_root, my_root) = app::get_mouse();
-                                let mx_local = mx_root - win_w.x();
-                                let my_local = my_root - win_w.y();
-                                let now_hit = hit_test_dot(
-                                    wid_w.x(),
-                                    wid_w.y(),
-                                    wid_w.h(),
-                                    mx_local,
-                                    my_local,
-                                )
-                                .filter(|&idx| idx < 2 || allow_maximize);
-
-                                if now_hit != s.hovered_dot {
-                                    s.hovered_dot = now_hit;
-                                    let keep = now_hit.is_some();
-                                    s.watch_active = keep;
-                                    drop(s);
-                                    wid_w.redraw();
-                                    if keep {
-                                        app::repeat_timeout3(0.05, handle);
-                                    }
-                                } else if s.hovered_dot.is_some() {
-                                    app::repeat_timeout3(0.05, handle);
-                                } else {
-                                    s.watch_active = false;
-                                }
-                            });
-                        }
-                    };
-
-                match ev {
-                    Event::Push | Event::Released
-                        if app::event_mouse_button() != MouseButton::Left =>
-                    {
-                        false
-                    }
-                    Event::Enter | Event::Move => {
-                        let hit = active_hit(app::event_x(), app::event_y());
-                        let changed = {
-                            let mut s = st.borrow_mut();
-                            if s.hovered_dot != hit {
-                                s.hovered_dot = hit;
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if changed {
-                            w.redraw();
-                        }
-                        if hit.is_some() {
-                            ensure_hover_watchdog(&st, w, &win_ctrl);
-                        }
-                        true
-                    }
-                    Event::Leave | Event::Unfocus | Event::Deactivate | Event::Hide => {
-                        let mut s = st.borrow_mut();
-                        if s.hovered_dot.is_some() || s.pressed_dot.is_some() {
-                            s.hovered_dot = None;
-                            s.pressed_dot = None;
-                            drop(s);
-                            w.redraw();
-                        }
-                        true
-                    }
-                    Event::Push => {
-                        let hit = active_hit(app::event_x(), app::event_y());
-                        {
-                            let mut s = st.borrow_mut();
-                            s.hovered_dot = hit;
-                            s.pressed_dot = hit;
-                        }
-                        w.redraw();
-                        if hit.is_some() {
-                            ensure_hover_watchdog(&st, w, &win_ctrl);
-                        }
-                        true
-                    }
-                    Event::Drag => {
-                        let hit = active_hit(app::event_x(), app::event_y());
-                        let mut s = st.borrow_mut();
-                        if s.hovered_dot != hit {
-                            s.hovered_dot = hit;
-                            drop(s);
-                            w.redraw();
-                        }
-                        true
-                    }
-                    Event::Released => {
-                        let hit = active_hit(app::event_x(), app::event_y());
-                        let prev_pressed = {
-                            let mut s = st.borrow_mut();
-                            let prev = s.pressed_dot.take();
-                            // Сразу «отжимаем» кнопку после клика, чтобы при сворачивании/разворачивании/закрытии
-                            // эффект нажатия никогда не застревал!
-                            s.hovered_dot = None;
-                            prev
-                        };
-                        w.redraw();
-
-                        if prev_pressed.is_some() && prev_pressed == hit {
-                            match hit {
-                                Some(0) => on_close(),
-                                Some(1) => win_ctrl.iconize(),
-                                Some(2) if allow_maximize => {
-                                    if win_ctrl.maximize_active() {
-                                        win_ctrl.un_maximize();
-                                    } else {
-                                        win_ctrl.maximize();
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        true
-                    }
-                    _ => false,
-                }
-            });
-        }
-
-        // Отрисовка центральной области шапки:
-        // - в главном окне IDE вместо длинного обрезающегося имени файла рисуется лаконичная
-        //   капсула рабочего пространства (и автоматически скрывается на узком окне);
-        // - во вспомогательных диалогах выводится заголовок диалога строго внутри свободной зоны.
-        let is_ide_main = ide_sender.is_some();
-        {
-            let st = Rc::clone(&state);
-            drag_widget.draw(move |w| {
-                let s = st.borrow();
-                if is_ide_main {
-                    // Показываем компактный бейдж только когда в зоне перетаскивания достаточно места
-                    let badge_text = "ideeditor";
-                    draw::set_font(Font::HelveticaBold, 11);
-                    let (tw, _) = draw::measure(badge_text, false);
-                    let pill_w = (tw + 28).max(96);
-                    let pill_h = 22;
-                    if w.w() >= pill_w + 36 {
-                        let parent_cx = w
-                            .parent()
-                            .map(|p| p.x() + p.w() / 2)
-                            .unwrap_or_else(|| w.x() + w.w() / 2);
-                        let px = (parent_cx - pill_w / 2)
-                            .max(w.x() + 8)
-                            .min(w.x() + w.w() - pill_w - 8);
-                        let py = w.y() + (w.h() - pill_h) / 2;
-
-                        let pill_bg = (
-                            ((s.panel_rgb.0 as u16 * 3 + s.border_rgb.0 as u16) / 4) as u8,
-                            ((s.panel_rgb.1 as u16 * 3 + s.border_rgb.1 as u16) / 4) as u8,
-                            ((s.panel_rgb.2 as u16 * 3 + s.border_rgb.2 as u16) / 4) as u8,
-                        );
-                        draw::set_draw_color(fltk_rgb(pill_bg.0, pill_bg.1, pill_bg.2));
-                        draw::draw_rounded_rectf(px, py, pill_w, pill_h, 6);
-                        draw::set_draw_color(fltk_rgb(
-                            s.border_rgb.0,
-                            s.border_rgb.1,
-                            s.border_rgb.2,
-                        ));
-                        draw::draw_rounded_rect(px, py, pill_w, pill_h, 6);
-
-                        let dot_size = 6;
-                        let dot_gap = 6;
-                        let text_w = if s.document_dirty {
-                            let w = pill_w - dot_gap - dot_size;
-                            let tx = px + (w - tw) / 2;
-                            let (r, g, b) = s.neon_rgb;
-                            draw::set_draw_color(fltk_rgb(r, g, b));
-                            draw::draw_pie(
-                                tx + tw + dot_gap,
-                                py + (pill_h - dot_size) / 2,
-                                dot_size,
-                                dot_size,
-                                0.0,
-                                360.0,
-                            );
-                            w
-                        } else {
-                            pill_w
-                        };
-                        draw::set_draw_color(fltk_rgb(s.muted_rgb.0, s.muted_rgb.1, s.muted_rgb.2));
-                        draw::draw_text2(badge_text, px, py, text_w, pill_h, Align::Center);
-                    }
-                } else if w.w() >= 48 {
-                    draw::set_font(Font::Helvetica, 13);
-                    draw::set_draw_color(fltk_rgb(s.text_rgb.0, s.text_rgb.1, s.text_rgb.2));
-                    draw::push_clip(w.x() + 6, w.y(), (w.w() - 12).max(1), w.h());
-                    draw::draw_text2(&s.title, w.x() + 6, w.y(), w.w() - 12, w.h(), Align::Center);
-                    draw::pop_clip();
-                }
-            });
-        }
-
-        // Перетаскивание окна с пропорциональной привязкой к курсору при «отрыве» из полноэкранного режима
-        {
-            let mut win_drag = win.clone();
-            let drag_session = Rc::new(RefCell::new(DragSession::default()));
-            drag_widget.handle(move |_w, ev| match ev {
-                Event::Push | Event::Released if app::event_mouse_button() != MouseButton::Left => {
-                    false
-                }
-                Event::Push => {
-                    if allow_maximize && app::event_clicks() {
-                        drag_session.borrow_mut().active = false;
-                        if win_drag.maximize_active() {
-                            win_drag.un_maximize();
-                        } else {
-                            win_drag.maximize();
-                        }
-                        return true;
-                    }
-
-                    let mx = app::event_x_root();
-                    let my = app::event_y_root();
-                    *drag_session.borrow_mut() = DragSession {
-                        active: true,
-                        start_root: (mx, my),
-                        offset: (mx - win_drag.x(), my - win_drag.y()),
-                    };
-                    true
-                }
-                Event::Drag => {
-                    let mut ds = drag_session.borrow_mut();
-                    if !ds.active {
-                        return true;
-                    }
-
-                    let mx = app::event_x_root();
-                    let my = app::event_y_root();
-
-                    if win_drag.maximize_active() {
-                        // Не срываем развёрнутое окно от случайного микродвижения < 4px при обычном клике
-                        if (mx - ds.start_root.0).abs() + (my - ds.start_root.1).abs() < 4 {
-                            return true;
-                        }
-
-                        // Запоминаем относительную долю по ширине экрана, где курсор держит шапку
-                        let max_w = win_drag.w().max(1) as f32;
-                        let ratio = ((mx - win_drag.x()) as f32 / max_w).clamp(0.18, 0.86);
-                        let grab_y = (my - win_drag.y()).clamp(6, TITLEBAR_HEIGHT - 6);
-
-                        win_drag.un_maximize();
-
-                        // Ставим восстановленное окно прямо под курсор мыши в ту же пропорциональную точку шапки
-                        let restored_w = win_drag.w();
-                        let min_dx = 200.min((restored_w / 2).max(80));
-                        let max_dx = (restored_w - 36).max(min_dx);
-                        let new_dx =
-                            ((restored_w as f32 * ratio).round() as i32).clamp(min_dx, max_dx);
-
-                        ds.offset = (new_dx, grab_y);
-                        win_drag.set_pos(mx - new_dx, my - grab_y);
-                        return true;
-                    }
-
-                    let (dx, dy) = ds.offset;
-                    win_drag.set_pos(mx - dx, my - dy);
-                    true
-                }
-                Event::Released | Event::Hide | Event::Deactivate => {
-                    drag_session.borrow_mut().active = false;
-                    true
-                }
-                _ => false,
-            });
-        }
+        wire_titlebar_background_draw(&mut bar, Rc::clone(&state));
+        wire_traffic_lights_widget(
+            &mut dots_widget,
+            win,
+            Rc::clone(&state),
+            allow_maximize,
+            on_close,
+        );
+        wire_drag_title_widget(
+            &mut drag_widget,
+            win,
+            Rc::clone(&state),
+            ide_sender.is_some(),
+            allow_maximize,
+        );
 
         let mut right_icons = right_icons;
         if let (Some(icons_w), Some(sender)) = (&mut right_icons, ide_sender) {
-            let st_draw = Rc::clone(&state);
-            icons_w.draw(move |w| {
-                let s = st_draw.borrow();
-                draw_ide_layout_icons(w.x(), w.y(), w.w(), w.h(), &s);
-            });
-
-            let st_ev = Rc::clone(&state);
-            let mut win_cursor = win.clone();
-            icons_w.handle(move |w, ev| match ev {
-                Event::Push | Event::Released if app::event_mouse_button() != MouseButton::Left => {
-                    false
-                }
-                Event::Enter | Event::Move => {
-                    let hit = hit_test_layout_icon(
-                        w.x(),
-                        w.y(),
-                        w.w(),
-                        w.h(),
-                        app::event_x(),
-                        app::event_y(),
-                    );
-                    let changed = {
-                        let mut s = st_ev.borrow_mut();
-                        if s.hovered_right_icon != hit {
-                            s.hovered_right_icon = hit;
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    win_cursor.set_cursor(if hit.is_some() {
-                        Cursor::Hand
-                    } else {
-                        Cursor::Default
-                    });
-                    if changed {
-                        w.redraw();
-                    }
-                    true
-                }
-                Event::Leave | Event::Hide | Event::Deactivate => {
-                    let mut s = st_ev.borrow_mut();
-                    let changed = s.hovered_right_icon.is_some() || s.pressed_right_icon.is_some();
-                    s.hovered_right_icon = None;
-                    s.pressed_right_icon = None;
-                    drop(s);
-                    win_cursor.set_cursor(Cursor::Default);
-                    if changed {
-                        w.redraw();
-                    }
-                    true
-                }
-                Event::Push => {
-                    let hit = hit_test_layout_icon(
-                        w.x(),
-                        w.y(),
-                        w.w(),
-                        w.h(),
-                        app::event_x(),
-                        app::event_y(),
-                    );
-                    {
-                        let mut s = st_ev.borrow_mut();
-                        s.hovered_right_icon = hit;
-                        s.pressed_right_icon = hit;
-                    }
-                    w.redraw();
-                    true
-                }
-                Event::Released => {
-                    let hit = hit_test_layout_icon(
-                        w.x(),
-                        w.y(),
-                        w.w(),
-                        w.h(),
-                        app::event_x(),
-                        app::event_y(),
-                    );
-                    let prev = {
-                        let mut s = st_ev.borrow_mut();
-                        let p = s.pressed_right_icon.take();
-                        s.hovered_right_icon = hit;
-                        p
-                    };
-                    w.redraw();
-                    if prev.is_some() && prev == hit {
-                        match hit {
-                            Some(0) => sender.send(AppMsg::ToggleSidebar),
-                            Some(1) => sender.send(AppMsg::ToggleTerminalCorner),
-                            Some(2) => sender.send(AppMsg::OpenStyleDialog),
-                            _ => {}
-                        }
-                    }
-                    true
-                }
-                _ => false,
-            });
+            wire_right_layout_icons(icons_w, win, Rc::clone(&state), sender);
         }
 
         Self {
@@ -872,6 +407,524 @@ fn hit_test_dot(wx: i32, wy: i32, wh: i32, mx: i32, my: i32) -> Option<usize> {
 }
 
 /// Рендерит 3 круглые точки macOS / Linux в физическом разрешении экрана (HiDPI 1:1, 16x MSAA)
+struct TrafficLightCtx {
+    key: DotsCacheKey,
+    dpi: f32,
+    allow_maximize: bool,
+    base_cy: f32,
+    centers: [f32; 3],
+    colors: [(u8, u8, u8); 3],
+    disabled_col: (u8, u8, u8),
+}
+
+fn wire_titlebar_background_draw(bar: &mut Flex, state: Rc<RefCell<HeaderThemeState>>) {
+    bar.draw(move |b| draw_titlebar_bar(b, &state));
+}
+
+fn draw_titlebar_bar(b: &mut Flex, st: &RefCell<HeaderThemeState>) {
+    let (panel_rgb, is_dark, ui_skin) = {
+        let s = st.borrow();
+        (s.panel_rgb, s.is_dark, s.ui_skin)
+    };
+    draw_glass_bar_background(
+        b.x(),
+        b.y(),
+        b.w(),
+        b.h(),
+        panel_rgb,
+        is_dark,
+        ui_skin,
+        true,
+    );
+    if b.w() <= 0 || b.h() <= 1 {
+        return;
+    }
+    draw::push_clip(b.x(), b.y(), b.w(), b.h() - 1);
+    with_transparent_controls(|| draw_flex_children(b));
+    draw::pop_clip();
+}
+
+fn draw_flex_children(b: &mut Flex) {
+    for idx in 0..b.children() {
+        if let Some(mut child) = b.child(idx) {
+            b.draw_child(&mut child);
+        }
+    }
+}
+
+fn wire_traffic_lights_widget<C>(
+    dots_widget: &mut Widget,
+    win: &Window,
+    state: Rc<RefCell<HeaderThemeState>>,
+    allow_maximize: bool,
+    mut on_close: C,
+) where
+    C: FnMut() + 'static,
+{
+    {
+        let st = Rc::clone(&state);
+        let win_dpi = win.clone();
+        dots_widget.draw(move |w| draw_traffic_lights_widget(w, &win_dpi, &st, allow_maximize));
+    }
+    {
+        let mut win_ctrl = win.clone();
+        dots_widget.handle(move |w, ev| {
+            handle_traffic_lights_event(w, ev, &state, &mut win_ctrl, allow_maximize, &mut on_close)
+        });
+    }
+}
+
+fn draw_traffic_lights_widget(
+    w: &Widget,
+    win_dpi: &Window,
+    st: &RefCell<HeaderThemeState>,
+    allow_maximize: bool,
+) {
+    let dpi = win_dpi.pixels_per_unit().clamp(1.0, 4.0);
+    let phys_w = ((w.w() as f32) * dpi).round().max(4.0) as i32;
+    let phys_h = ((w.h() as f32) * dpi).round().max(4.0) as i32;
+
+    let mut s = st.borrow_mut();
+    if s.dots_cache.len() > 24 {
+        s.dots_cache.clear();
+    }
+
+    let key = DotsCacheKey {
+        phys_w,
+        phys_h,
+        panel_rgb: s.panel_rgb,
+        text_rgb: s.text_rgb,
+        muted_rgb: s.muted_rgb,
+        is_dark: s.is_dark,
+        controls_style: s.controls_style,
+        hovered_dot: s.hovered_dot,
+        pressed_dot: s.pressed_dot,
+    };
+
+    if !s.dots_cache.contains_key(&key)
+        && let Some(mut img) = build_hidpi_traffic_lights(key, dpi, allow_maximize)
+    {
+        img.scale(w.w(), w.h(), false, true);
+        s.dots_cache.insert(key, img);
+    }
+
+    if let Some(img) = s.dots_cache.get_mut(&key) {
+        img.draw(w.x(), w.y(), w.w(), w.h());
+    }
+}
+
+fn active_dot_hit(w: &Widget, mx: i32, my: i32, allow_maximize: bool) -> Option<usize> {
+    hit_test_dot(w.x(), w.y(), w.h(), mx, my).filter(|&idx| idx < 2 || allow_maximize)
+}
+
+fn ensure_dots_hover_watchdog(
+    st_ref: &Rc<RefCell<HeaderThemeState>>,
+    wid: &Widget,
+    win_ref: &Window,
+    allow_maximize: bool,
+) {
+    let should_start = {
+        let mut s = st_ref.borrow_mut();
+        if s.hovered_dot.is_some() && !s.watch_active {
+            s.watch_active = true;
+            true
+        } else {
+            false
+        }
+    };
+    if !should_start {
+        return;
+    }
+    let st_w = Rc::clone(st_ref);
+    let mut wid_w = wid.clone();
+    let win_w = win_ref.clone();
+    app::add_timeout3(0.05, move |handle| {
+        poll_dots_hover_watchdog(&st_w, &mut wid_w, &win_w, allow_maximize, handle);
+    });
+}
+
+fn poll_dots_hover_watchdog(
+    st_w: &RefCell<HeaderThemeState>,
+    wid_w: &mut Widget,
+    win_w: &Window,
+    allow_maximize: bool,
+    handle: app::TimeoutHandle,
+) {
+    let mut s = st_w.borrow_mut();
+    let widget_alive = !wid_w.was_deleted();
+    if !widget_alive || win_w.was_deleted() || !win_w.shown() {
+        s.hovered_dot = None;
+        s.pressed_dot = None;
+        s.watch_active = false;
+        drop(s);
+        if widget_alive {
+            wid_w.redraw();
+        }
+        return;
+    }
+    if s.pressed_dot.is_some() {
+        app::repeat_timeout3(0.05, handle);
+        return;
+    }
+    let (mx_root, my_root) = app::get_mouse();
+    let now_hit = active_dot_hit(
+        wid_w,
+        mx_root - win_w.x(),
+        my_root - win_w.y(),
+        allow_maximize,
+    );
+
+    if now_hit != s.hovered_dot {
+        s.hovered_dot = now_hit;
+        let keep = now_hit.is_some();
+        s.watch_active = keep;
+        drop(s);
+        wid_w.redraw();
+        if keep {
+            app::repeat_timeout3(0.05, handle);
+        }
+    } else if s.hovered_dot.is_some() {
+        app::repeat_timeout3(0.05, handle);
+    } else {
+        s.watch_active = false;
+    }
+}
+
+fn handle_traffic_lights_event<C: FnMut()>(
+    w: &mut Widget,
+    ev: Event,
+    st: &Rc<RefCell<HeaderThemeState>>,
+    win_ctrl: &mut Window,
+    allow_maximize: bool,
+    on_close: &mut C,
+) -> bool {
+    match ev {
+        Event::Push | Event::Released if app::event_mouse_button() != MouseButton::Left => false,
+        Event::Enter | Event::Move => {
+            let hit = active_dot_hit(w, app::event_x(), app::event_y(), allow_maximize);
+            update_hovered_dot(w, st, hit);
+            if hit.is_some() {
+                ensure_dots_hover_watchdog(st, w, win_ctrl, allow_maximize);
+            }
+            true
+        }
+        Event::Leave | Event::Unfocus | Event::Deactivate | Event::Hide => {
+            clear_dot_interaction(w, st);
+            true
+        }
+        Event::Push => {
+            let hit = active_dot_hit(w, app::event_x(), app::event_y(), allow_maximize);
+            {
+                let mut s = st.borrow_mut();
+                s.hovered_dot = hit;
+                s.pressed_dot = hit;
+            }
+            w.redraw();
+            if hit.is_some() {
+                ensure_dots_hover_watchdog(st, w, win_ctrl, allow_maximize);
+            }
+            true
+        }
+        Event::Drag => {
+            let hit = active_dot_hit(w, app::event_x(), app::event_y(), allow_maximize);
+            update_hovered_dot(w, st, hit);
+            true
+        }
+        Event::Released => {
+            let hit = active_dot_hit(w, app::event_x(), app::event_y(), allow_maximize);
+            let prev_pressed = {
+                let mut s = st.borrow_mut();
+                let prev = s.pressed_dot.take();
+                s.hovered_dot = None;
+                prev
+            };
+            w.redraw();
+            if prev_pressed.is_some() && prev_pressed == hit {
+                dispatch_traffic_light_click(hit, win_ctrl, allow_maximize, on_close);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn update_hovered_dot(w: &mut Widget, st: &RefCell<HeaderThemeState>, hit: Option<usize>) {
+    let mut s = st.borrow_mut();
+    if s.hovered_dot != hit {
+        s.hovered_dot = hit;
+        drop(s);
+        w.redraw();
+    }
+}
+
+fn clear_dot_interaction(w: &mut Widget, st: &RefCell<HeaderThemeState>) {
+    let mut s = st.borrow_mut();
+    if s.hovered_dot.is_some() || s.pressed_dot.is_some() {
+        s.hovered_dot = None;
+        s.pressed_dot = None;
+        drop(s);
+        w.redraw();
+    }
+}
+
+fn toggle_window_maximize(win: &mut Window) {
+    if win.maximize_active() {
+        win.un_maximize();
+    } else {
+        win.maximize();
+    }
+}
+
+fn dispatch_traffic_light_click<C: FnMut()>(
+    hit: Option<usize>,
+    win_ctrl: &mut Window,
+    allow_maximize: bool,
+    on_close: &mut C,
+) {
+    match hit {
+        Some(0) => on_close(),
+        Some(1) => win_ctrl.iconize(),
+        Some(2) if allow_maximize => toggle_window_maximize(win_ctrl),
+        _ => {}
+    }
+}
+
+fn wire_drag_title_widget(
+    drag_widget: &mut Widget,
+    win: &Window,
+    state: Rc<RefCell<HeaderThemeState>>,
+    is_ide_main: bool,
+    allow_maximize: bool,
+) {
+    drag_widget.draw(move |w| draw_drag_title_widget(w, &state.borrow(), is_ide_main));
+
+    let mut win_drag = win.clone();
+    let drag_session = Rc::new(RefCell::new(DragSession::default()));
+    drag_widget.handle(move |_w, ev| {
+        handle_drag_title_event(ev, &mut win_drag, &drag_session, allow_maximize)
+    });
+}
+
+fn draw_drag_title_widget(w: &Widget, s: &HeaderThemeState, is_ide_main: bool) {
+    if is_ide_main {
+        draw_ide_center_badge(w, s);
+    } else if w.w() >= 48 {
+        draw::set_font(Font::Helvetica, 13);
+        draw::set_draw_color(fltk_rgb(s.text_rgb.0, s.text_rgb.1, s.text_rgb.2));
+        draw::push_clip(w.x() + 6, w.y(), (w.w() - 12).max(1), w.h());
+        draw::draw_text2(&s.title, w.x() + 6, w.y(), w.w() - 12, w.h(), Align::Center);
+        draw::pop_clip();
+    }
+}
+
+fn draw_ide_center_badge(w: &Widget, s: &HeaderThemeState) {
+    let badge_text = "ideeditor";
+    draw::set_font(Font::HelveticaBold, 11);
+    let (tw, _) = draw::measure(badge_text, false);
+    let pill_w = (tw + 28).max(96);
+    let pill_h = 22;
+    if w.w() < pill_w + 36 {
+        return;
+    }
+
+    let parent_cx = w
+        .parent()
+        .map_or_else(|| w.x() + w.w() / 2, |p| p.x() + p.w() / 2);
+    let px = (parent_cx - pill_w / 2)
+        .max(w.x() + 8)
+        .min(w.x() + w.w() - pill_w - 8);
+    let py = w.y() + (w.h() - pill_h) / 2;
+
+    let pill_bg = (
+        ((s.panel_rgb.0 as u16 * 3 + s.border_rgb.0 as u16) / 4) as u8,
+        ((s.panel_rgb.1 as u16 * 3 + s.border_rgb.1 as u16) / 4) as u8,
+        ((s.panel_rgb.2 as u16 * 3 + s.border_rgb.2 as u16) / 4) as u8,
+    );
+    draw::set_draw_color(fltk_rgb(pill_bg.0, pill_bg.1, pill_bg.2));
+    draw::draw_rounded_rectf(px, py, pill_w, pill_h, 6);
+    draw::set_draw_color(fltk_rgb(s.border_rgb.0, s.border_rgb.1, s.border_rgb.2));
+    draw::draw_rounded_rect(px, py, pill_w, pill_h, 6);
+
+    let dot_size = 6;
+    let dot_gap = 6;
+    let text_w = if s.document_dirty {
+        let width = pill_w - dot_gap - dot_size;
+        let tx = px + (width - tw) / 2;
+        let (r, g, b) = s.neon_rgb;
+        draw::set_draw_color(fltk_rgb(r, g, b));
+        draw::draw_pie(
+            tx + tw + dot_gap,
+            py + (pill_h - dot_size) / 2,
+            dot_size,
+            dot_size,
+            0.0,
+            360.0,
+        );
+        width
+    } else {
+        pill_w
+    };
+    draw::set_draw_color(fltk_rgb(s.muted_rgb.0, s.muted_rgb.1, s.muted_rgb.2));
+    draw::draw_text2(badge_text, px, py, text_w, pill_h, Align::Center);
+}
+
+fn handle_drag_title_event(
+    ev: Event,
+    win_drag: &mut Window,
+    drag_session: &RefCell<DragSession>,
+    allow_maximize: bool,
+) -> bool {
+    match ev {
+        Event::Push | Event::Released if app::event_mouse_button() != MouseButton::Left => false,
+        Event::Push => {
+            if allow_maximize && app::event_clicks() {
+                drag_session.borrow_mut().active = false;
+                toggle_window_maximize(win_drag);
+                return true;
+            }
+            let mx = app::event_x_root();
+            let my = app::event_y_root();
+            *drag_session.borrow_mut() = DragSession {
+                active: true,
+                start_root: (mx, my),
+                offset: (mx - win_drag.x(), my - win_drag.y()),
+            };
+            true
+        }
+        Event::Drag => {
+            handle_window_drag_motion(win_drag, &mut drag_session.borrow_mut());
+            true
+        }
+        Event::Released | Event::Hide | Event::Deactivate => {
+            drag_session.borrow_mut().active = false;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn handle_window_drag_motion(win_drag: &mut Window, ds: &mut DragSession) {
+    if !ds.active {
+        return;
+    }
+    let mx = app::event_x_root();
+    let my = app::event_y_root();
+
+    if win_drag.maximize_active() {
+        if (mx - ds.start_root.0).abs() + (my - ds.start_root.1).abs() < 4 {
+            return;
+        }
+        let max_w = win_drag.w().max(1) as f32;
+        let ratio = ((mx - win_drag.x()) as f32 / max_w).clamp(0.18, 0.86);
+        let grab_y = (my - win_drag.y()).clamp(6, TITLEBAR_HEIGHT - 6);
+
+        win_drag.un_maximize();
+
+        let restored_w = win_drag.w();
+        let min_dx = 200.min((restored_w / 2).max(80));
+        let max_dx = (restored_w - 36).max(min_dx);
+        let new_dx = ((restored_w as f32 * ratio).round() as i32).clamp(min_dx, max_dx);
+
+        ds.offset = (new_dx, grab_y);
+        win_drag.set_pos(mx - new_dx, my - grab_y);
+        return;
+    }
+
+    let (dx, dy) = ds.offset;
+    win_drag.set_pos(mx - dx, my - dy);
+}
+
+fn wire_right_layout_icons(
+    icons_w: &mut Widget,
+    win: &Window,
+    state: Rc<RefCell<HeaderThemeState>>,
+    sender: app::Sender<AppMsg>,
+) {
+    let st_draw = Rc::clone(&state);
+    icons_w.draw(move |w| {
+        let s = st_draw.borrow();
+        draw_ide_layout_icons(w.x(), w.y(), w.w(), w.h(), &s);
+    });
+
+    let mut win_cursor = win.clone();
+    icons_w.handle(move |w, ev| {
+        handle_right_layout_icons_event(w, ev, &state, &mut win_cursor, sender)
+    });
+}
+
+fn handle_right_layout_icons_event(
+    w: &mut Widget,
+    ev: Event,
+    st_ev: &RefCell<HeaderThemeState>,
+    win_cursor: &mut Window,
+    sender: app::Sender<AppMsg>,
+) -> bool {
+    match ev {
+        Event::Push | Event::Released if app::event_mouse_button() != MouseButton::Left => false,
+        Event::Enter | Event::Move => {
+            let hit =
+                hit_test_layout_icon(w.x(), w.y(), w.w(), w.h(), app::event_x(), app::event_y());
+            let mut s = st_ev.borrow_mut();
+            let changed = s.hovered_right_icon != hit;
+            s.hovered_right_icon = hit;
+            drop(s);
+            win_cursor.set_cursor(if hit.is_some() {
+                Cursor::Hand
+            } else {
+                Cursor::Default
+            });
+            if changed {
+                w.redraw();
+            }
+            true
+        }
+        Event::Leave | Event::Hide | Event::Deactivate => {
+            let mut s = st_ev.borrow_mut();
+            let changed = s.hovered_right_icon.is_some() || s.pressed_right_icon.is_some();
+            s.hovered_right_icon = None;
+            s.pressed_right_icon = None;
+            drop(s);
+            win_cursor.set_cursor(Cursor::Default);
+            if changed {
+                w.redraw();
+            }
+            true
+        }
+        Event::Push => {
+            let hit =
+                hit_test_layout_icon(w.x(), w.y(), w.w(), w.h(), app::event_x(), app::event_y());
+            {
+                let mut s = st_ev.borrow_mut();
+                s.hovered_right_icon = hit;
+                s.pressed_right_icon = hit;
+            }
+            w.redraw();
+            true
+        }
+        Event::Released => {
+            let hit =
+                hit_test_layout_icon(w.x(), w.y(), w.w(), w.h(), app::event_x(), app::event_y());
+            let prev = {
+                let mut s = st_ev.borrow_mut();
+                let p = s.pressed_right_icon.take();
+                s.hovered_right_icon = hit;
+                p
+            };
+            w.redraw();
+            if prev.is_some() && prev == hit {
+                match hit {
+                    Some(0) => sender.send(AppMsg::ToggleSidebar),
+                    Some(1) => sender.send(AppMsg::ToggleTerminalCorner),
+                    Some(2) => sender.send(AppMsg::OpenStyleDialog),
+                    _ => {}
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// с эффектом затемнения и лёгкого вдавливания конкретной кнопки при наведении/клике.
 fn build_hidpi_traffic_lights(
     key: DotsCacheKey,
@@ -884,12 +937,41 @@ fn build_hidpi_traffic_lights(
         return None;
     }
 
-    let panel_rgb = key.panel_rgb;
-    let is_dark = key.is_dark;
-    let centers = [16.0 * dpi, 37.0 * dpi, 58.0 * dpi];
-    let base_cy = (phys_h as f32 - 1.0) * 0.5;
-    let cluster_active = key.hovered_dot.is_some() || key.pressed_dot.is_some();
+    let (colors, disabled_col) = resolve_traffic_light_palette(&key, allow_maximize);
+    let ctx = TrafficLightCtx {
+        key,
+        dpi,
+        allow_maximize,
+        base_cy: (phys_h as f32 - 1.0) * 0.5,
+        centers: [16.0 * dpi, 37.0 * dpi, 58.0 * dpi],
+        colors,
+        disabled_col,
+    };
 
+    let mut rgba = Vec::with_capacity((phys_w * phys_h * 4) as usize);
+    for py in 0..phys_h {
+        for px in 0..phys_w {
+            let mut out = ControlPixel::new(ctx.key.panel_rgb, true);
+            let (xf, yf) = (px as f32, py as f32);
+            if ctx.key.controls_style == WindowControlsStyle::MinimalGlyphs {
+                render_minimal_glyphs_pixel(&mut out, &ctx, xf, yf);
+            } else {
+                render_round_dots_pixel(&mut out, &ctx, xf, yf);
+            }
+            out.append(&mut rgba);
+        }
+    }
+
+    RgbImage::new(&rgba, phys_w, phys_h, ColorDepth::Rgba8).ok()
+}
+
+type RgbTriplet = (u8, u8, u8);
+
+fn resolve_traffic_light_palette(
+    key: &DotsCacheKey,
+    allow_maximize: bool,
+) -> ([RgbTriplet; 3], RgbTriplet) {
+    let panel_rgb = key.panel_rgb;
     let mono_col = (
         mix(panel_rgb.0, key.muted_rgb.0, 0.55),
         mix(panel_rgb.1, key.muted_rgb.1, 0.55),
@@ -900,209 +982,209 @@ fn build_hidpi_traffic_lights(
         mix(panel_rgb.1, key.muted_rgb.1, 0.30),
         mix(panel_rgb.2, key.muted_rgb.2, 0.30),
     );
-
-    let active_colors: [(u8, u8, u8); 3] = [
-        (255, 95, 86),  // Красный — закрыть
-        (255, 189, 46), // Жёлтый — свернуть
+    let active_colors = [
+        (255, 95, 86),
+        (255, 189, 46),
         if allow_maximize {
-            (40, 200, 64) // Зелёный — развернуть
+            (40, 200, 64)
         } else {
             disabled_col
         },
     ];
-    let colors: [(u8, u8, u8); 3] = match key.controls_style {
-        WindowControlsStyle::MacTrafficLights => active_colors,
-        WindowControlsStyle::MonochromeDots => {
-            if cluster_active {
-                active_colors
-            } else {
-                [
-                    mono_col,
-                    mono_col,
-                    if allow_maximize {
-                        mono_col
-                    } else {
-                        disabled_col
-                    },
-                ]
-            }
-        }
-        WindowControlsStyle::MinimalGlyphs => active_colors,
+    let cluster_active = key.hovered_dot.is_some() || key.pressed_dot.is_some();
+    let colors = if key.controls_style == WindowControlsStyle::MonochromeDots && !cluster_active {
+        let third = if allow_maximize {
+            mono_col
+        } else {
+            disabled_col
+        };
+        [mono_col, mono_col, third]
+    } else {
+        active_colors
     };
+    (colors, disabled_col)
+}
 
-    let mut rgba = Vec::with_capacity((phys_w * phys_h * 4) as usize);
-    for py in 0..phys_h {
-        for px in 0..phys_w {
-            let mut out = ControlPixel::new(panel_rgb, true);
-            let xf = px as f32;
-            let yf = py as f32;
+fn render_minimal_glyphs_pixel(out: &mut ControlPixel, ctx: &TrafficLightCtx, xf: f32, yf: f32) {
+    let dy = yf - ctx.base_cy;
+    for (idx, &cx) in ctx.centers.iter().enumerate() {
+        let is_pressed = ctx.key.pressed_dot == Some(idx);
+        let is_hovered = ctx.key.hovered_dot == Some(idx);
+        let dx = xf - cx;
 
-            if key.controls_style == WindowControlsStyle::MinimalGlyphs {
-                for (idx, &cx) in centers.iter().enumerate() {
-                    let is_pressed = key.pressed_dot == Some(idx);
-                    let is_hovered = key.hovered_dot == Some(idx);
-                    let dx = xf - cx;
-                    let dy = yf - base_cy;
+        let pill_dist = (dx * dx + dy * dy).sqrt() - 8.4 * ctx.dpi;
+        if (is_hovered || is_pressed) && pill_dist < 1.0 {
+            let cov = (0.5 - pill_dist * 0.5).clamp(0.0, 1.0);
+            let pill_col = glyph_hover_pill_color(&ctx.key, idx, is_pressed);
+            let alpha = cov * if idx == 0 { 0.94 } else { 0.85 };
+            out.over(pill_col, alpha);
+        }
 
-                    // Плавная плашка подсветки при наведении/нажатии
-                    let pill_r = 8.4 * dpi;
-                    let pill_dist = (dx * dx + dy * dy).sqrt() - pill_r;
-                    if (is_hovered || is_pressed) && pill_dist < 1.0 {
-                        let cov = (0.5 - pill_dist * 0.5).clamp(0.0, 1.0);
-                        let pill_col = if idx == 0 {
-                            if is_pressed {
-                                (196, 24, 36)
-                            } else {
-                                (232, 17, 35)
-                            }
-                        } else if is_dark {
-                            (
-                                panel_rgb.0.saturating_add(34),
-                                panel_rgb.1.saturating_add(36),
-                                panel_rgb.2.saturating_add(42),
-                            )
-                        } else {
-                            (
-                                panel_rgb.0.saturating_sub(24),
-                                panel_rgb.1.saturating_sub(22),
-                                panel_rgb.2.saturating_sub(18),
-                            )
-                        };
-                        let alpha = cov * if idx == 0 { 0.94 } else { 0.85 };
-                        out.over(pill_col, alpha);
-                    }
-
-                    // Геометрический векторный глиф: × (0), — (1), □ (2)
-                    let half = 3.8 * dpi;
-                    let stroke = (0.72 * dpi).max(0.65);
-                    let g_dist = match idx {
-                        0 => {
-                            if dx.abs() <= half + stroke && dy.abs() <= half + stroke {
-                                let d1 = (dx - dy).abs() * std::f32::consts::FRAC_1_SQRT_2;
-                                let d2 = (dx + dy).abs() * std::f32::consts::FRAC_1_SQRT_2;
-                                d1.min(d2) - stroke
-                            } else {
-                                10.0
-                            }
-                        }
-                        1 => {
-                            let qx = (dx.abs() - half).max(0.0);
-                            let qy = dy.abs();
-                            (qx * qx + qy * qy).sqrt() - stroke
-                        }
-                        _ => {
-                            let half_sq = 3.5 * dpi;
-                            let box_d = dx.abs().max(dy.abs()) - half_sq;
-                            box_d.abs() - stroke * 0.92
-                        }
-                    };
-
-                    if g_dist < 0.85 {
-                        let cov = (0.55 - g_dist * 0.65).clamp(0.0, 1.0);
-                        let glyph_col = if idx == 0 && (is_hovered || is_pressed) {
-                            (255, 255, 255)
-                        } else if idx == 2 && !allow_maximize {
-                            disabled_col
-                        } else if is_hovered || is_pressed {
-                            key.text_rgb
-                        } else {
-                            key.muted_rgb
-                        };
-                        out.over(glyph_col, cov);
-                    }
-                }
-            } else {
-                for (idx, &cx) in centers.iter().enumerate() {
-                    let is_pressed = key.pressed_dot == Some(idx);
-                    let is_hovered = key.hovered_dot == Some(idx);
-
-                    let (cy, radius) = if is_pressed {
-                        (base_cy + 1.10 * dpi, 5.80 * dpi)
-                    } else if is_hovered {
-                        (base_cy + 0.65 * dpi, 5.98 * dpi)
-                    } else {
-                        (base_cy, 6.20 * dpi)
-                    };
-                    let r_sq = radius * radius;
-
-                    let dx = xf - cx;
-                    let dy = yf - cy;
-                    let dist = (dx * dx + dy * dy).sqrt() - radius;
-
-                    if dist < 1.1 {
-                        let cov = if dist < -1.1 {
-                            1.0
-                        } else {
-                            let mut inside = 0;
-                            for sy in 0..4 {
-                                let oy = dy - 0.375 + (sy as f32) * 0.25;
-                                for sx in 0..4 {
-                                    let ox = dx - 0.375 + (sx as f32) * 0.25;
-                                    if ox * ox + oy * oy <= r_sq {
-                                        inside += 1;
-                                    }
-                                }
-                            }
-                            inside as f32 / 16.0
-                        };
-
-                        if cov > 0.0 {
-                            let (mut cr, mut cg, mut cb) = colors[idx];
-
-                            if is_pressed {
-                                cr = mix(cr, 12, 0.38);
-                                cg = mix(cg, 12, 0.38);
-                                cb = mix(cb, 16, 0.38);
-                                if dy < 0.0 && dist > -2.0 * dpi {
-                                    let inner_sh = ((-dy / radius)
-                                        * ((dist + 2.0 * dpi) / (2.0 * dpi)))
-                                        .clamp(0.0, 1.0)
-                                        * 0.35;
-                                    cr = mix(cr, 0, inner_sh);
-                                    cg = mix(cg, 0, inner_sh);
-                                    cb = mix(cb, 0, inner_sh);
-                                }
-                            } else if is_hovered {
-                                cr = mix(cr, 16, 0.24);
-                                cg = mix(cg, 16, 0.24);
-                                cb = mix(cb, 22, 0.24);
-                                if dy < 0.0 && dist > -1.7 * dpi {
-                                    let inner_sh = ((-dy / radius)
-                                        * ((dist + 1.7 * dpi) / (1.7 * dpi)))
-                                        .clamp(0.0, 1.0)
-                                        * 0.25;
-                                    cr = mix(cr, 8, inner_sh);
-                                    cg = mix(cg, 8, inner_sh);
-                                    cb = mix(cb, 12, inner_sh);
-                                }
-                            } else {
-                                let spec =
-                                    ((-dy / radius) * 0.65 + 0.25).clamp(0.0, 1.0).powi(2) * 0.16;
-                                cr = mix(cr, 255, spec);
-                                cg = mix(cg, 255, spec);
-                                cb = mix(cb, 255, spec);
-                            }
-
-                            if dist > -0.95 * dpi {
-                                let rim_alpha = if is_pressed || is_hovered { 0.30 } else { 0.18 };
-                                let rim = ((dist + 0.95 * dpi) / (0.95 * dpi)).clamp(0.0, 1.0)
-                                    * rim_alpha;
-                                cr = mix(cr, 12, rim);
-                                cg = mix(cg, 12, rim);
-                                cb = mix(cb, 18, rim);
-                            }
-
-                            out.over((cr, cg, cb), cov);
-                        }
-                    }
-                }
-            }
-
-            out.append(&mut rgba);
+        let g_dist = minimal_glyph_sdf(idx, dx, dy, ctx.dpi);
+        if g_dist < 0.85 {
+            let cov = (0.55 - g_dist * 0.65).clamp(0.0, 1.0);
+            let glyph_col = resolve_minimal_glyph_color(ctx, idx, is_hovered || is_pressed);
+            out.over(glyph_col, cov);
         }
     }
+}
 
-    RgbImage::new(&rgba, phys_w, phys_h, ColorDepth::Rgba8).ok()
+fn glyph_hover_pill_color(key: &DotsCacheKey, idx: usize, is_pressed: bool) -> (u8, u8, u8) {
+    let p = key.panel_rgb;
+    if idx == 0 {
+        if is_pressed {
+            (196, 24, 36)
+        } else {
+            (232, 17, 35)
+        }
+    } else if key.is_dark {
+        (
+            p.0.saturating_add(34),
+            p.1.saturating_add(36),
+            p.2.saturating_add(42),
+        )
+    } else {
+        (
+            p.0.saturating_sub(24),
+            p.1.saturating_sub(22),
+            p.2.saturating_sub(18),
+        )
+    }
+}
+
+fn minimal_glyph_sdf(idx: usize, dx: f32, dy: f32, dpi: f32) -> f32 {
+    let half = 3.8 * dpi;
+    let stroke = (0.72 * dpi).max(0.65);
+    match idx {
+        0 => {
+            if dx.abs() <= half + stroke && dy.abs() <= half + stroke {
+                let d1 = (dx - dy).abs() * std::f32::consts::FRAC_1_SQRT_2;
+                let d2 = (dx + dy).abs() * std::f32::consts::FRAC_1_SQRT_2;
+                d1.min(d2) - stroke
+            } else {
+                10.0
+            }
+        }
+        1 => {
+            let qx = (dx.abs() - half).max(0.0);
+            (qx * qx + dy * dy).sqrt() - stroke
+        }
+        _ => {
+            let box_d = dx.abs().max(dy.abs()) - 3.5 * dpi;
+            box_d.abs() - stroke * 0.92
+        }
+    }
+}
+
+fn resolve_minimal_glyph_color(ctx: &TrafficLightCtx, idx: usize, active: bool) -> (u8, u8, u8) {
+    if idx == 0 && active {
+        (255, 255, 255)
+    } else if idx == 2 && !ctx.allow_maximize {
+        ctx.disabled_col
+    } else if active {
+        ctx.key.text_rgb
+    } else {
+        ctx.key.muted_rgb
+    }
+}
+
+fn render_round_dots_pixel(out: &mut ControlPixel, ctx: &TrafficLightCtx, xf: f32, yf: f32) {
+    for (idx, &cx) in ctx.centers.iter().enumerate() {
+        let is_pressed = ctx.key.pressed_dot == Some(idx);
+        let is_hovered = ctx.key.hovered_dot == Some(idx);
+        let (cy, radius) = round_dot_geometry(ctx.base_cy, ctx.dpi, is_pressed, is_hovered);
+        let dx = xf - cx;
+        let dy = yf - cy;
+        let dist = (dx * dx + dy * dy).sqrt() - radius;
+        if dist >= 1.1 {
+            continue;
+        }
+        let cov = msaa_circle_coverage(dx, dy, radius, dist);
+        if cov > 0.0 {
+            let shaded = shade_round_dot_color(
+                ctx.colors[idx],
+                (dy, radius, dist, ctx.dpi),
+                is_pressed,
+                is_hovered,
+            );
+            out.over(shaded, cov);
+        }
+    }
+}
+
+fn round_dot_geometry(base_cy: f32, dpi: f32, is_pressed: bool, is_hovered: bool) -> (f32, f32) {
+    if is_pressed {
+        (base_cy + 1.10 * dpi, 5.80 * dpi)
+    } else if is_hovered {
+        (base_cy + 0.65 * dpi, 5.98 * dpi)
+    } else {
+        (base_cy, 6.20 * dpi)
+    }
+}
+
+fn msaa_circle_coverage(dx: f32, dy: f32, radius: f32, dist: f32) -> f32 {
+    if dist < -1.1 {
+        return 1.0;
+    }
+    let r_sq = radius * radius;
+    let mut inside = 0;
+    for sy in 0..4 {
+        let oy = dy - 0.375 + (sy as f32) * 0.25;
+        for sx in 0..4 {
+            let ox = dx - 0.375 + (sx as f32) * 0.25;
+            if ox * ox + oy * oy <= r_sq {
+                inside += 1;
+            }
+        }
+    }
+    inside as f32 / 16.0
+}
+
+fn shade_round_dot_color(
+    base: (u8, u8, u8),
+    geom: (f32, f32, f32, f32),
+    is_pressed: bool,
+    is_hovered: bool,
+) -> (u8, u8, u8) {
+    let (dy, radius, dist, dpi) = geom;
+    let (mut cr, mut cg, mut cb) = base;
+
+    if is_pressed {
+        cr = mix(cr, 12, 0.38);
+        cg = mix(cg, 12, 0.38);
+        cb = mix(cb, 16, 0.38);
+        if dy < 0.0 && dist > -2.0 * dpi {
+            let sh = ((-dy / radius) * ((dist + 2.0 * dpi) / (2.0 * dpi))).clamp(0.0, 1.0) * 0.35;
+            cr = mix(cr, 0, sh);
+            cg = mix(cg, 0, sh);
+            cb = mix(cb, 0, sh);
+        }
+    } else if is_hovered {
+        cr = mix(cr, 16, 0.24);
+        cg = mix(cg, 16, 0.24);
+        cb = mix(cb, 22, 0.24);
+        if dy < 0.0 && dist > -1.7 * dpi {
+            let sh = ((-dy / radius) * ((dist + 1.7 * dpi) / (1.7 * dpi))).clamp(0.0, 1.0) * 0.25;
+            cr = mix(cr, 8, sh);
+            cg = mix(cg, 8, sh);
+            cb = mix(cb, 12, sh);
+        }
+    } else {
+        let spec = ((-dy / radius) * 0.65 + 0.25).clamp(0.0, 1.0).powi(2) * 0.16;
+        cr = mix(cr, 255, spec);
+        cg = mix(cg, 255, spec);
+        cb = mix(cb, 255, spec);
+    }
+
+    if dist > -0.95 * dpi {
+        let rim_alpha = if is_pressed || is_hovered { 0.30 } else { 0.18 };
+        let rim = ((dist + 0.95 * dpi) / (0.95 * dpi)).clamp(0.0, 1.0) * rim_alpha;
+        cr = mix(cr, 12, rim);
+        cg = mix(cg, 12, rim);
+        cb = mix(cb, 18, rim);
+    }
+
+    (cr, cg, cb)
 }
 
 #[inline]
@@ -1206,6 +1288,15 @@ pub enum SplitterAxis {
     Horizontal,
 }
 
+struct SplitterRuntimeState {
+    axis: SplitterAxis,
+    resize_cursor: Cursor,
+    hovered: Rc<Cell<bool>>,
+    dragging: Rc<Cell<bool>>,
+    start_coord: Rc<Cell<i32>>,
+    start_size: Rc<Cell<i32>>,
+}
+
 /// Создаёт интерактивный разделитель панелей (Sash) в стиле VS Code / Zed с подсветкой
 /// при наведении, перетаскиванием мышью и сбросом размера по двойному клику.
 pub fn create_panel_splitter<G, D, R>(
@@ -1224,150 +1315,171 @@ where
     let mut sash = Widget::default();
     let hovered = Rc::new(Cell::new(false));
     let dragging = Rc::new(Cell::new(false));
-    let start_coord = Rc::new(Cell::new(0i32));
-    let start_size = Rc::new(Cell::new(0i32));
 
     {
         let hov = Rc::clone(&hovered);
         let drg = Rc::clone(&dragging);
         sash.draw(move |w| {
-            if w.w() <= 0 || w.h() <= 0 {
-                return;
-            }
-            let cfg = live_cfg.borrow();
-            let chrome = cfg.chrome_palette();
-            draw::set_draw_color(fltk_rgb(
-                chrome.panel_bg.0,
-                chrome.panel_bg.1,
-                chrome.panel_bg.2,
-            ));
-            draw::draw_rectf(w.x(), w.y(), w.w(), w.h());
-
-            let active = hov.get() || drg.get();
-            let line_col = if active {
-                chrome.neon_rgb
-            } else {
-                chrome.border_rgb
-            };
-            draw::set_draw_color(fltk_rgb(line_col.0, line_col.1, line_col.2));
-
-            match axis {
-                SplitterAxis::Vertical => {
-                    let cx = w.x() + w.w() / 2;
-                    draw::draw_yxline(cx, w.y(), w.y() + w.h() - 1);
-                    if active {
-                        draw::draw_yxline(cx + 1, w.y(), w.y() + w.h() - 1);
-                    }
-                }
-                SplitterAxis::Horizontal => {
-                    let cy = w.y() + w.h() / 2;
-                    draw::draw_xyline(w.x(), cy, w.x() + w.w() - 1);
-                    if active {
-                        draw::draw_xyline(w.x(), cy + 1, w.x() + w.w() - 1);
-                    } else {
-                        // Тонкая центральная ручка-индикатор (28px), показывающая возможность растягивания
-                        let grip_w = 28.min(w.w() / 3);
-                        if grip_w >= 10 {
-                            let gx = w.x() + (w.w() - grip_w) / 2;
-                            draw::set_draw_color(fltk_rgb(
-                                chrome.muted_fg.0,
-                                chrome.muted_fg.1,
-                                chrome.muted_fg.2,
-                            ));
-                            draw::draw_xyline(gx, cy, gx + grip_w);
-                        }
-                    }
-                }
-            }
+            draw_panel_splitter(w, axis, &live_cfg.borrow(), hov.get() || drg.get());
         });
     }
 
-    {
-        let mut win_cur = win.clone();
-        let hov = Rc::clone(&hovered);
-        let drg = Rc::clone(&dragging);
-        let s_coord = Rc::clone(&start_coord);
-        let s_size = Rc::clone(&start_size);
-        let resize_cursor = match axis {
+    let runtime = SplitterRuntimeState {
+        axis,
+        resize_cursor: match axis {
             SplitterAxis::Vertical => Cursor::WE,
             SplitterAxis::Horizontal => Cursor::NS,
-        };
-
-        sash.handle(move |w, ev| match ev {
-            Event::Push | Event::Released if app::event_mouse_button() != MouseButton::Left => {
-                false
-            }
-            Event::Enter | Event::Move => {
-                win_cur.set_cursor(resize_cursor);
-                if !hov.get() {
-                    hov.set(true);
-                    w.redraw();
-                }
-                true
-            }
-            Event::Leave => {
-                if !drg.get() {
-                    win_cur.set_cursor(Cursor::Default);
-                }
-                if hov.get() {
-                    hov.set(false);
-                    w.redraw();
-                }
-                true
-            }
-            Event::Push => {
-                if app::event_clicks() {
-                    drg.set(false);
-                    on_reset_size();
-                    return true;
-                }
-                drg.set(true);
-                s_coord.set(match axis {
-                    SplitterAxis::Vertical => app::event_x_root(),
-                    SplitterAxis::Horizontal => app::event_y_root(),
-                });
-                s_size.set(get_current_size());
-                win_cur.set_cursor(resize_cursor);
-                w.redraw();
-                true
-            }
-            Event::Drag => {
-                if !drg.get() {
-                    return true;
-                }
-                let next_size = match axis {
-                    SplitterAxis::Vertical => {
-                        let dx = app::event_x_root() - s_coord.get();
-                        s_size.get() + dx
-                    }
-                    SplitterAxis::Horizontal => {
-                        let dy = s_coord.get() - app::event_y_root();
-                        s_size.get() + dy
-                    }
-                };
-                on_drag_size(next_size);
-                true
-            }
-            Event::Released => {
-                drg.set(false);
-                if !hov.get() {
-                    win_cur.set_cursor(Cursor::Default);
-                }
-                w.redraw();
-                true
-            }
-            Event::Hide | Event::Deactivate => {
-                let was_hovered = hov.replace(false);
-                let was_dragging = drg.replace(false);
-                if was_hovered || was_dragging {
-                    win_cur.set_cursor(Cursor::Default);
-                    w.redraw();
-                }
-                false
-            }
-            _ => false,
-        });
-    }
+        },
+        hovered,
+        dragging,
+        start_coord: Rc::new(Cell::new(0)),
+        start_size: Rc::new(Cell::new(0)),
+    };
+    let mut win_cur = win.clone();
+    sash.handle(move |w, ev| {
+        handle_panel_splitter_event(
+            w,
+            ev,
+            &mut win_cur,
+            &runtime,
+            (&get_current_size, &mut on_drag_size, &mut on_reset_size),
+        )
+    });
 
     sash
+}
+
+fn draw_panel_splitter(w: &Widget, axis: SplitterAxis, cfg: &EditorStyleConfig, active: bool) {
+    if w.w() <= 0 || w.h() <= 0 {
+        return;
+    }
+    let chrome = cfg.chrome_palette();
+    draw::set_draw_color(fltk_rgb(
+        chrome.panel_bg.0,
+        chrome.panel_bg.1,
+        chrome.panel_bg.2,
+    ));
+    draw::draw_rectf(w.x(), w.y(), w.w(), w.h());
+
+    let line_col = if active {
+        chrome.neon_rgb
+    } else {
+        chrome.border_rgb
+    };
+    draw::set_draw_color(fltk_rgb(line_col.0, line_col.1, line_col.2));
+
+    match axis {
+        SplitterAxis::Vertical => {
+            let cx = w.x() + w.w() / 2;
+            draw::draw_yxline(cx, w.y(), w.y() + w.h() - 1);
+            if active {
+                draw::draw_yxline(cx + 1, w.y(), w.y() + w.h() - 1);
+            }
+        }
+        SplitterAxis::Horizontal => {
+            let cy = w.y() + w.h() / 2;
+            draw::draw_xyline(w.x(), cy, w.x() + w.w() - 1);
+            if active {
+                draw::draw_xyline(w.x(), cy + 1, w.x() + w.w() - 1);
+            } else if w.w() >= 30 {
+                let grip_w = 28.min(w.w() / 3);
+                let gx = w.x() + (w.w() - grip_w) / 2;
+                draw::set_draw_color(fltk_rgb(
+                    chrome.muted_fg.0,
+                    chrome.muted_fg.1,
+                    chrome.muted_fg.2,
+                ));
+                draw::draw_xyline(gx, cy, gx + grip_w);
+            }
+        }
+    }
+}
+
+fn handle_panel_splitter_event<G, D, R>(
+    w: &mut Widget,
+    ev: Event,
+    win_cur: &mut Window,
+    rt: &SplitterRuntimeState,
+    callbacks: (&G, &mut D, &mut R),
+) -> bool
+where
+    G: Fn() -> i32,
+    D: FnMut(i32),
+    R: FnMut(),
+{
+    let (get_current_size, on_drag_size, on_reset_size) = callbacks;
+    match ev {
+        Event::Push | Event::Released if app::event_mouse_button() != MouseButton::Left => false,
+        Event::Enter | Event::Move => {
+            win_cur.set_cursor(rt.resize_cursor);
+            if !rt.hovered.replace(true) {
+                w.redraw();
+            }
+            true
+        }
+        Event::Leave => {
+            if !rt.dragging.get() {
+                win_cur.set_cursor(Cursor::Default);
+            }
+            if rt.hovered.replace(false) {
+                w.redraw();
+            }
+            true
+        }
+        Event::Push => {
+            if app::event_clicks() {
+                rt.dragging.set(false);
+                on_reset_size();
+                return true;
+            }
+            rt.dragging.set(true);
+            rt.start_coord.set(splitter_root_coord(rt.axis));
+            rt.start_size.set(get_current_size());
+            win_cur.set_cursor(rt.resize_cursor);
+            w.redraw();
+            true
+        }
+        Event::Drag => {
+            if rt.dragging.get() {
+                on_drag_size(compute_dragged_splitter_size(rt));
+            }
+            true
+        }
+        Event::Released => {
+            rt.dragging.set(false);
+            if !rt.hovered.get() {
+                win_cur.set_cursor(Cursor::Default);
+            }
+            w.redraw();
+            true
+        }
+        Event::Hide | Event::Deactivate => {
+            let had_hover = rt.hovered.replace(false);
+            let had_drag = rt.dragging.replace(false);
+            if had_hover || had_drag {
+                win_cur.set_cursor(Cursor::Default);
+                w.redraw();
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn splitter_root_coord(axis: SplitterAxis) -> i32 {
+    match axis {
+        SplitterAxis::Vertical => app::event_x_root(),
+        SplitterAxis::Horizontal => app::event_y_root(),
+    }
+}
+
+fn compute_dragged_splitter_size(rt: &SplitterRuntimeState) -> i32 {
+    match rt.axis {
+        SplitterAxis::Vertical => {
+            rt.start_size.get() + (app::event_x_root() - rt.start_coord.get())
+        }
+        SplitterAxis::Horizontal => {
+            rt.start_size.get() + (rt.start_coord.get() - app::event_y_root())
+        }
+    }
 }

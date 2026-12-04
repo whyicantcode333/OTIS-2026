@@ -20,7 +20,7 @@ use fltk::{
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
 /// Сообщения графического интерфейса (передаются через канал `app::channel`).
@@ -315,108 +315,27 @@ impl EditorTab {
             let marker_breakpoints = Rc::clone(&breakpoints);
             let render_state = Rc::clone(&overlay_state);
             breakpoint_layer.draw(move |layer| {
-                let st = render_state.get();
-
-                // 1. Направляющая максимальной ширины строки (80 / 100 / 120 символов)
-                if let Some(cols) = st.ruler_columns {
-                    let gutter_w = marker_editor.linenumber_width();
-                    let text_left = marker_editor.x() + gutter_w;
-                    let text_w = (marker_editor.w() - gutter_w - 16).max(0);
-                    let text_h = (marker_editor.h() - 16).max(0);
-                    if text_w > 24 && text_h > 10 {
-                        let top_pos = marker_editor.xy_to_position(
-                            text_left + 2,
-                            marker_editor.y() + 4,
-                            PositionType::Character,
-                        );
-                        let top_line_start = marker_editor.line_start(top_pos.max(0));
-                        let (col0_x, _) = marker_editor.position_to_xy(top_line_start);
-                        let base_x = if col0_x > 0 { col0_x } else { text_left + 3 };
-
-                        draw::set_font(Font::Courier, marker_editor.text_size());
-                        let char_w = draw::width("0").max(4.0);
-                        let ruler_x = (base_x as f64 + char_w * (cols as f64)).round() as i32;
-
-                        if ruler_x >= text_left && ruler_x < text_left + text_w {
-                            let rr =
-                                ((st.bg_rgb.0 as u16 * 3 + st.border_rgb.0 as u16 * 2) / 5) as u8;
-                            let rg =
-                                ((st.bg_rgb.1 as u16 * 3 + st.border_rgb.1 as u16 * 2) / 5) as u8;
-                            let rb =
-                                ((st.bg_rgb.2 as u16 * 3 + st.border_rgb.2 as u16 * 2) / 5) as u8;
-                            draw::push_clip(text_left, marker_editor.y(), text_w, text_h);
-                            draw::set_draw_rgb_color(rr, rg, rb);
-                            draw::draw_yxline(
-                                ruler_x,
-                                marker_editor.y(),
-                                marker_editor.y() + text_h - 1,
-                            );
-                            draw::pop_clip();
-                        }
-                    }
-                }
-
-                // 2. Красные маркеры активных точек останова в левой зоне поля номеров строк
-                if !marker_breakpoints.borrow().is_empty() {
-                    let text = marker_buffer.text();
-                    draw::push_clip(layer.x(), layer.y(), 18, layer.h());
-                    for &line in marker_breakpoints.borrow().iter() {
-                        let position = byte_position_for_line_column(&text, line, 1) as i32;
-                        let (_, row_y) = marker_editor.position_to_xy(position);
-                        let marker_y = row_y + ((marker_editor.text_size() - 8) / 2).max(1);
-                        if row_y > 0
-                            && marker_y + 8 >= layer.y()
-                            && marker_y < layer.y() + layer.h()
-                        {
-                            draw::draw_circle_fill(
-                                layer.x() + 4,
-                                marker_y,
-                                8,
-                                Color::from_rgb(232, 52, 72),
-                            );
-                        }
-                    }
-                    draw::pop_clip();
-                }
+                draw_editor_overlays(
+                    layer,
+                    &marker_editor,
+                    &marker_buffer,
+                    &marker_breakpoints.borrow(),
+                    render_state.get(),
+                );
             });
         }
         {
             let marker_editor = editor.clone();
             let marker_buffer = buffer.clone();
             breakpoint_layer.handle(move |layer, event| {
-                let mx = app::event_x();
-                let my = app::event_y();
-                let inside = mx >= layer.x()
-                    && mx < layer.x() + layer.w()
-                    && my >= layer.y()
-                    && my < layer.y() + layer.h();
-
-                if event == Event::MouseWheel
-                    && inside
-                    && app::event_state().contains(Shortcut::Ctrl)
-                {
-                    match app::event_dy() {
-                        app::MouseWheel::Up => sender.send(AppMsg::ZoomFontDelta(1)),
-                        app::MouseWheel::Down => sender.send(AppMsg::ZoomFontDelta(-1)),
-                        _ => {}
-                    }
-                    return true;
-                }
-
-                if event != Event::Push {
-                    return false;
-                }
-                if mx < layer.x() || mx >= layer.x() + 16 {
-                    return false;
-                }
-                let position = marker_editor.xy_to_position(
-                    marker_editor.x() + marker_editor.linenumber_width() + 3,
-                    my,
-                    PositionType::Character,
-                );
-                let line = (marker_buffer.count_lines(0, position.max(0)) + 1) as usize;
-                sender.send(AppMsg::ToggleBreakpoint(doc_id, line));
-                true
+                handle_breakpoint_layer_event(
+                    layer,
+                    event,
+                    &marker_editor,
+                    &marker_buffer,
+                    doc_id,
+                    sender,
+                )
             });
         }
 
@@ -456,155 +375,26 @@ impl EditorTab {
         let weak_context = Rc::downgrade(&modify_context);
         let sender_modify = sender;
         buffer.add_modify_callback(move |pos, inserted, deleted, _restyled, deleted_text| {
-            if inserted <= 0 && deleted <= 0 {
-                return;
-            }
-            let Some(context) = weak_context.upgrade() else {
-                return;
-            };
-            let mut context = context.borrow_mut();
-            let Some(context) = context.as_mut() else {
-                return;
-            };
-
-            if deleted > 0 {
-                context.styles.remove(pos, pos + deleted);
-            }
-            if inserted > 0 {
-                context.styles.insert(pos, &"A".repeat(inserted as usize));
-            }
-
-            {
-                let mut syntax = context.syntax.borrow_mut();
-                let start = pos.max(0) as usize;
-                let end = start.saturating_add(deleted.max(0) as usize);
-                if end <= syntax.len() {
-                    syntax.replace_range(start..end, &"A".repeat(inserted.max(0) as usize));
-                } else {
-                    *syntax = "A".repeat(context.buffer.length().max(0) as usize);
-                }
-            }
-
-            if context.replaying.get() {
-                return;
-            }
-
-            let inserted_text = if inserted > 0 {
-                context
-                    .buffer
-                    .text_range(pos, pos + inserted)
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let cursor_before = pos.saturating_add(deleted);
-            let cursor_after = pos.saturating_add(inserted);
-            let command = TextEditCommand::new(
-                pos.max(0) as usize,
+            handle_buffer_modified(
+                &weak_context,
+                doc_id,
+                sender_modify,
+                (pos, inserted, deleted),
                 deleted_text,
-                inserted_text,
-                cursor_before,
-                cursor_after,
             );
-            sender_modify.send(AppMsg::BufferEdited(doc_id, command));
         });
 
         let buffer_for_events = buffer.clone();
         let mut marker_events = breakpoint_layer.clone();
-        editor.handle(move |ed, event| match event {
-            Event::Push => {
-                let mouse_x = app::event_x();
-                if mouse_x >= ed.x() && mouse_x < ed.x() + ed.linenumber_width() {
-                    let position = ed.xy_to_position(
-                        ed.x() + ed.linenumber_width() + 3,
-                        app::event_y(),
-                        PositionType::Character,
-                    );
-                    let line = (buffer_for_events.count_lines(0, position.max(0)) + 1) as usize;
-                    sender.send(AppMsg::ToggleBreakpoint(doc_id, line));
-                    true
-                } else {
-                    false
-                }
-            }
-            Event::MouseWheel => {
-                let mx = app::event_x();
-                let my = app::event_y();
-                let inside =
-                    mx >= ed.x() && mx < ed.x() + ed.w() && my >= ed.y() && my < ed.y() + ed.h();
-                if !inside {
-                    return false;
-                }
-                if app::event_state().contains(Shortcut::Ctrl) {
-                    match app::event_dy() {
-                        app::MouseWheel::Up => sender.send(AppMsg::ZoomFontDelta(1)),
-                        app::MouseWheel::Down => sender.send(AppMsg::ZoomFontDelta(-1)),
-                        _ => {}
-                    }
-                    return true;
-                }
-                marker_events.redraw();
-                sender.send(AppMsg::CursorMoved(doc_id));
-                // Всегда поглощаем колесо мыши внутри редактора, чтобы C++ FLTK `Fl_Group`
-                // не пересылал остаток скролла в консоль компилятора или боковую панель.
-                true
-            }
-            Event::KeyDown
-                if app::event_state().contains(Shortcut::Ctrl)
-                    && app::event_state().contains(Shortcut::Shift)
-                    && app::event_key() == Key::from_char('z') =>
-            {
-                sender.send(AppMsg::EditRedo);
-                true
-            }
-            Event::KeyDown
-                if app::event_state().contains(Shortcut::Ctrl)
-                    && !app::event_state().contains(Shortcut::Shift)
-                    && app::event_key() == Key::from_char('z') =>
-            {
-                sender.send(AppMsg::EditUndo);
-                true
-            }
-            Event::KeyDown
-                if app::event_state().contains(Shortcut::Ctrl)
-                    && app::event_key() == Key::from_char('y') =>
-            {
-                sender.send(AppMsg::EditRedo);
-                true
-            }
-            Event::KeyDown
-                if app::event_state().contains(Shortcut::Ctrl)
-                    && matches!(app::event_key(), k if k == Key::from_char('=') || k == Key::from_char('+')) =>
-            {
-                sender.send(AppMsg::ZoomFontDelta(1));
-                true
-            }
-            Event::KeyDown
-                if app::event_state().contains(Shortcut::Ctrl)
-                    && app::event_key() == Key::from_char('-') =>
-            {
-                sender.send(AppMsg::ZoomFontDelta(-1));
-                true
-            }
-            Event::KeyDown
-                if app::event_state().contains(Shortcut::Ctrl)
-                    && app::event_key() == Key::from_char('0') =>
-            {
-                sender.send(AppMsg::ZoomFontReset);
-                true
-            }
-            Event::KeyDown if app::event_key() == Key::F5 => {
-                let position = ed.insert_position().max(0);
-                let line = (buffer_for_events.count_lines(0, position) + 1) as usize;
-                sender.send(AppMsg::ToggleBreakpoint(doc_id, line));
-                true
-            }
-            Event::KeyUp | Event::Released | Event::Drag => {
-                marker_events.redraw();
-                sender.send(AppMsg::CursorMoved(doc_id));
-                false
-            }
-            _ => false,
+        editor.handle(move |ed, event| {
+            handle_editor_event(
+                ed,
+                event,
+                doc_id,
+                &buffer_for_events,
+                &mut marker_events,
+                sender,
+            )
         });
 
         let mut tab = Self {
@@ -849,79 +639,366 @@ impl EditorTab {
     }
 }
 
+fn draw_editor_overlays(
+    layer: &Widget,
+    editor: &TextEditor,
+    buffer: &TextBuffer,
+    breakpoints: &HashSet<usize>,
+    st: OverlayRenderState,
+) {
+    if let Some(cols) = st.ruler_columns {
+        draw_column_ruler(editor, cols, st);
+    }
+    if !breakpoints.is_empty() {
+        draw_breakpoint_markers(layer, editor, buffer, breakpoints);
+    }
+}
+
+fn draw_column_ruler(editor: &TextEditor, cols: usize, st: OverlayRenderState) {
+    let gutter_w = editor.linenumber_width();
+    let text_left = editor.x() + gutter_w;
+    let text_w = (editor.w() - gutter_w - 16).max(0);
+    let text_h = (editor.h() - 16).max(0);
+    if text_w <= 24 || text_h <= 10 {
+        return;
+    }
+
+    let top_pos = editor.xy_to_position(text_left + 2, editor.y() + 4, PositionType::Character);
+    let top_line_start = editor.line_start(top_pos.max(0));
+    let (col0_x, _) = editor.position_to_xy(top_line_start);
+    let base_x = if col0_x > 0 { col0_x } else { text_left + 3 };
+
+    draw::set_font(Font::Courier, editor.text_size());
+    let char_w = draw::width("0").max(4.0);
+    let ruler_x = (base_x as f64 + char_w * (cols as f64)).round() as i32;
+    if ruler_x < text_left || ruler_x >= text_left + text_w {
+        return;
+    }
+
+    let rr = ((st.bg_rgb.0 as u16 * 3 + st.border_rgb.0 as u16 * 2) / 5) as u8;
+    let rg = ((st.bg_rgb.1 as u16 * 3 + st.border_rgb.1 as u16 * 2) / 5) as u8;
+    let rb = ((st.bg_rgb.2 as u16 * 3 + st.border_rgb.2 as u16 * 2) / 5) as u8;
+    draw::push_clip(text_left, editor.y(), text_w, text_h);
+    draw::set_draw_rgb_color(rr, rg, rb);
+    draw::draw_yxline(ruler_x, editor.y(), editor.y() + text_h - 1);
+    draw::pop_clip();
+}
+
+fn draw_breakpoint_markers(
+    layer: &Widget,
+    editor: &TextEditor,
+    buffer: &TextBuffer,
+    breakpoints: &HashSet<usize>,
+) {
+    let text = buffer.text();
+    draw::push_clip(layer.x(), layer.y(), 18, layer.h());
+    for &line in breakpoints {
+        let position = byte_position_for_line_column(&text, line, 1) as i32;
+        let (_, row_y) = editor.position_to_xy(position);
+        let marker_y = row_y + ((editor.text_size() - 8) / 2).max(1);
+        if row_y > 0 && marker_y + 8 >= layer.y() && marker_y < layer.y() + layer.h() {
+            draw::draw_circle_fill(layer.x() + 4, marker_y, 8, Color::from_rgb(232, 52, 72));
+        }
+    }
+    draw::pop_clip();
+}
+
+fn send_ctrl_wheel_zoom(sender: app::Sender<AppMsg>) {
+    match app::event_dy() {
+        app::MouseWheel::Up => sender.send(AppMsg::ZoomFontDelta(1)),
+        app::MouseWheel::Down => sender.send(AppMsg::ZoomFontDelta(-1)),
+        _ => {}
+    }
+}
+
+fn is_pointer_in_rect(x: i32, y: i32, w: i32, h: i32) -> bool {
+    let mx = app::event_x();
+    let my = app::event_y();
+    mx >= x && mx < x + w && my >= y && my < y + h
+}
+
+fn handle_breakpoint_layer_event(
+    layer: &Widget,
+    event: Event,
+    editor: &TextEditor,
+    buffer: &TextBuffer,
+    doc_id: usize,
+    sender: app::Sender<AppMsg>,
+) -> bool {
+    let inside = is_pointer_in_rect(layer.x(), layer.y(), layer.w(), layer.h());
+    if event == Event::MouseWheel && inside && app::event_state().contains(Shortcut::Ctrl) {
+        send_ctrl_wheel_zoom(sender);
+        return true;
+    }
+
+    let mx = app::event_x();
+    if event != Event::Push || mx < layer.x() || mx >= layer.x() + 16 {
+        return false;
+    }
+    let position = editor.xy_to_position(
+        editor.x() + editor.linenumber_width() + 3,
+        app::event_y(),
+        PositionType::Character,
+    );
+    let line = (buffer.count_lines(0, position.max(0)) + 1) as usize;
+    sender.send(AppMsg::ToggleBreakpoint(doc_id, line));
+    true
+}
+
+fn handle_buffer_modified(
+    weak_context: &Weak<RefCell<Option<ModifyContext>>>,
+    doc_id: usize,
+    sender: app::Sender<AppMsg>,
+    delta: (i32, i32, i32),
+    deleted_text: &str,
+) {
+    let (pos, inserted, deleted) = delta;
+    if inserted <= 0 && deleted <= 0 {
+        return;
+    }
+    let Some(context_rc) = weak_context.upgrade() else {
+        return;
+    };
+    let mut context_guard = context_rc.borrow_mut();
+    let Some(context) = context_guard.as_mut() else {
+        return;
+    };
+
+    sync_modified_style_buffers(context, pos, inserted, deleted);
+    if context.replaying.get() {
+        return;
+    }
+
+    let inserted_text = if inserted > 0 {
+        context
+            .buffer
+            .text_range(pos, pos + inserted)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let command = TextEditCommand::new(
+        pos.max(0) as usize,
+        deleted_text,
+        inserted_text,
+        pos.saturating_add(deleted),
+        pos.saturating_add(inserted),
+    );
+    sender.send(AppMsg::BufferEdited(doc_id, command));
+}
+
+fn sync_modified_style_buffers(context: &mut ModifyContext, pos: i32, inserted: i32, deleted: i32) {
+    if deleted > 0 {
+        context.styles.remove(pos, pos + deleted);
+    }
+    if inserted > 0 {
+        context.styles.insert(pos, &"A".repeat(inserted as usize));
+    }
+
+    let mut syntax = context.syntax.borrow_mut();
+    let start = pos.max(0) as usize;
+    let end = start.saturating_add(deleted.max(0) as usize);
+    if end <= syntax.len() {
+        syntax.replace_range(start..end, &"A".repeat(inserted.max(0) as usize));
+    } else {
+        *syntax = "A".repeat(context.buffer.length().max(0) as usize);
+    }
+}
+
+fn handle_editor_event(
+    ed: &mut TextEditor,
+    event: Event,
+    doc_id: usize,
+    buffer: &TextBuffer,
+    marker_events: &mut Widget,
+    sender: app::Sender<AppMsg>,
+) -> bool {
+    match event {
+        Event::Push => handle_editor_gutter_click(ed, buffer, doc_id, sender),
+        Event::MouseWheel => handle_editor_wheel(ed, doc_id, marker_events, sender),
+        Event::KeyDown => handle_editor_key_down(ed, buffer, doc_id, sender),
+        Event::KeyUp | Event::Released | Event::Drag => {
+            marker_events.redraw();
+            sender.send(AppMsg::CursorMoved(doc_id));
+            false
+        }
+        _ => false,
+    }
+}
+
+fn handle_editor_gutter_click(
+    ed: &TextEditor,
+    buffer: &TextBuffer,
+    doc_id: usize,
+    sender: app::Sender<AppMsg>,
+) -> bool {
+    let mouse_x = app::event_x();
+    if mouse_x < ed.x() || mouse_x >= ed.x() + ed.linenumber_width() {
+        return false;
+    }
+    let position = ed.xy_to_position(
+        ed.x() + ed.linenumber_width() + 3,
+        app::event_y(),
+        PositionType::Character,
+    );
+    let line = (buffer.count_lines(0, position.max(0)) + 1) as usize;
+    sender.send(AppMsg::ToggleBreakpoint(doc_id, line));
+    true
+}
+
+fn handle_editor_wheel(
+    ed: &TextEditor,
+    doc_id: usize,
+    marker_events: &mut Widget,
+    sender: app::Sender<AppMsg>,
+) -> bool {
+    if !is_pointer_in_rect(ed.x(), ed.y(), ed.w(), ed.h()) {
+        return false;
+    }
+    if app::event_state().contains(Shortcut::Ctrl) {
+        send_ctrl_wheel_zoom(sender);
+        return true;
+    }
+    marker_events.redraw();
+    sender.send(AppMsg::CursorMoved(doc_id));
+    true
+}
+
+fn handle_editor_key_down(
+    ed: &TextEditor,
+    buffer: &TextBuffer,
+    doc_id: usize,
+    sender: app::Sender<AppMsg>,
+) -> bool {
+    let key = app::event_key();
+    if key == Key::F5 {
+        let position = ed.insert_position().max(0);
+        let line = (buffer.count_lines(0, position) + 1) as usize;
+        sender.send(AppMsg::ToggleBreakpoint(doc_id, line));
+        return true;
+    }
+    if !app::event_state().contains(Shortcut::Ctrl) {
+        return false;
+    }
+    let has_shift = app::event_state().contains(Shortcut::Shift);
+    let msg = if key == Key::from_char('z') {
+        Some(if has_shift {
+            AppMsg::EditRedo
+        } else {
+            AppMsg::EditUndo
+        })
+    } else if key == Key::from_char('y') {
+        Some(AppMsg::EditRedo)
+    } else if key == Key::from_char('=') || key == Key::from_char('+') {
+        Some(AppMsg::ZoomFontDelta(1))
+    } else if key == Key::from_char('-') {
+        Some(AppMsg::ZoomFontDelta(-1))
+    } else if key == Key::from_char('0') {
+        Some(AppMsg::ZoomFontReset)
+    } else {
+        None
+    };
+
+    if let Some(m) = msg {
+        sender.send(m);
+        true
+    } else {
+        false
+    }
+}
+
 fn find_matching_brackets(
     bytes: &[u8],
     syntax_styles: &[u8],
     cursor: usize,
 ) -> Option<(usize, usize)> {
+    let anchor = resolve_bracket_anchor(bytes, syntax_styles, cursor)?;
+    match bytes[anchor] {
+        b'(' => scan_forward_bracket(bytes, syntax_styles, anchor, b'(', b')'),
+        b'[' => scan_forward_bracket(bytes, syntax_styles, anchor, b'[', b']'),
+        b'{' => scan_forward_bracket(bytes, syntax_styles, anchor, b'{', b'}'),
+        b')' => scan_backward_bracket(bytes, syntax_styles, anchor, b'(', b')'),
+        b']' => scan_backward_bracket(bytes, syntax_styles, anchor, b'[', b']'),
+        b'}' => scan_backward_bracket(bytes, syntax_styles, anchor, b'{', b'}'),
+        _ => None,
+    }
+}
+
+#[inline]
+fn is_code_style_byte(syntax_styles: &[u8], idx: usize) -> bool {
+    !matches!(syntax_styles.get(idx).copied(), Some(b'D' | b'F'))
+}
+
+#[inline]
+fn is_code_bracket_at(bytes: &[u8], syntax_styles: &[u8], idx: usize) -> bool {
+    matches!(
+        bytes.get(idx),
+        Some(b'(' | b')' | b'[' | b']' | b'{' | b'}')
+    ) && is_code_style_byte(syntax_styles, idx)
+}
+
+fn resolve_bracket_anchor(bytes: &[u8], syntax_styles: &[u8], cursor: usize) -> Option<usize> {
     if bytes.is_empty() {
         return None;
     }
-    let is_code_byte =
-        |idx: usize| -> bool { !matches!(syntax_styles.get(idx).copied(), Some(b'D' | b'F')) };
-    let is_bracket = |b: u8| matches!(b, b'(' | b')' | b'[' | b']' | b'{' | b'}');
-
-    let anchor = if cursor < bytes.len() && is_bracket(bytes[cursor]) && is_code_byte(cursor) {
-        cursor
-    } else if cursor > 0 && is_bracket(bytes[cursor - 1]) && is_code_byte(cursor - 1) {
-        cursor - 1
+    if is_code_bracket_at(bytes, syntax_styles, cursor) {
+        Some(cursor)
+    } else if cursor > 0 && is_code_bracket_at(bytes, syntax_styles, cursor - 1) {
+        Some(cursor - 1)
     } else {
-        return None;
-    };
-
-    let ch = bytes[anchor];
-    let max_scan = 32 * 1024;
-
-    match ch {
-        b'(' | b'[' | b'{' => {
-            let close = match ch {
-                b'(' => b')',
-                b'[' => b']',
-                _ => b'}',
-            };
-            let limit = bytes.len().min(anchor.saturating_add(max_scan));
-            let mut depth = 0i32;
-            for (idx, &b) in bytes.iter().enumerate().take(limit).skip(anchor) {
-                if !is_code_byte(idx) {
-                    continue;
-                }
-                if b == ch {
-                    depth += 1;
-                } else if b == close {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some((anchor, idx));
-                    }
-                }
-            }
-            None
-        }
-        b')' | b']' | b'}' => {
-            let open = match ch {
-                b')' => b'(',
-                b']' => b'[',
-                _ => b'{',
-            };
-            let min_idx = anchor.saturating_sub(max_scan);
-            let mut depth = 0i32;
-            for idx in (min_idx..=anchor).rev() {
-                if !is_code_byte(idx) {
-                    continue;
-                }
-                let b = bytes[idx];
-                if b == ch {
-                    depth += 1;
-                } else if b == open {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some((idx, anchor));
-                    }
-                }
-            }
-            None
-        }
-        _ => None,
+        None
     }
+}
+
+fn scan_forward_bracket(
+    bytes: &[u8],
+    syntax_styles: &[u8],
+    anchor: usize,
+    open: u8,
+    close: u8,
+) -> Option<(usize, usize)> {
+    let limit = bytes.len().min(anchor.saturating_add(32 * 1024));
+    let mut depth = 0i32;
+    for (idx, &b) in bytes.iter().enumerate().take(limit).skip(anchor) {
+        if !is_code_style_byte(syntax_styles, idx) {
+            continue;
+        }
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some((anchor, idx));
+            }
+        }
+    }
+    None
+}
+
+fn scan_backward_bracket(
+    bytes: &[u8],
+    syntax_styles: &[u8],
+    anchor: usize,
+    open: u8,
+    close: u8,
+) -> Option<(usize, usize)> {
+    let min_idx = anchor.saturating_sub(32 * 1024);
+    let mut depth = 0i32;
+    for idx in (min_idx..=anchor).rev() {
+        if !is_code_style_byte(syntax_styles, idx) {
+            continue;
+        }
+        let b = bytes[idx];
+        if b == close {
+            depth += 1;
+        } else if b == open {
+            depth -= 1;
+            if depth == 0 {
+                return Some((idx, anchor));
+            }
+        }
+    }
+    None
 }
 
 fn byte_range_for_line(text: &str, line: usize) -> Option<(usize, usize)> {
