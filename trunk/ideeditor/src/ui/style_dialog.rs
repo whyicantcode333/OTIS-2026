@@ -18,7 +18,7 @@ use crate::{
 use fltk::{
     app,
     button::{Button, CheckButton},
-    enums::{Align, Color, Event, Font, FrameType},
+    enums::{Align, Event, Font, FrameType},
     frame::Frame,
     group::{Flex, FlexType},
     menu::Choice,
@@ -498,15 +498,15 @@ impl StyleDialog {
         self.titlebar.apply_theme(cfg);
 
         let chrome = cfg.chrome_palette();
-        let panel_col = Color::from_rgb(chrome.panel_bg.0, chrome.panel_bg.1, chrome.panel_bg.2);
-        let surface_col = Color::from_rgb(
+        let panel_col = fltk_rgb(chrome.panel_bg.0, chrome.panel_bg.1, chrome.panel_bg.2);
+        let surface_col = fltk_rgb(
             chrome.surface_bg.0,
             chrome.surface_bg.1,
             chrome.surface_bg.2,
         );
-        let text_col = Color::from_rgb(chrome.text_fg.0, chrome.text_fg.1, chrome.text_fg.2);
-        let muted_col = Color::from_rgb(chrome.muted_fg.0, chrome.muted_fg.1, chrome.muted_fg.2);
-        let neon_col = Color::from_rgb(chrome.neon_rgb.0, chrome.neon_rgb.1, chrome.neon_rgb.2);
+        let text_col = fltk_rgb(chrome.text_fg.0, chrome.text_fg.1, chrome.text_fg.2);
+        let muted_col = fltk_rgb(chrome.muted_fg.0, chrome.muted_fg.1, chrome.muted_fg.2);
+        let neon_col = fltk_rgb(chrome.neon_rgb.0, chrome.neon_rgb.1, chrome.neon_rgb.2);
 
         self.window.set_color(panel_col);
 

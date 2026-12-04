@@ -35,9 +35,15 @@ impl SourceLanguage {
         if sample.lines().any(|line| {
             let line = line.trim_start();
             line.starts_with("#include") || line.starts_with("using namespace ")
-        }) || ["std::cout", "std::cin", "std::cerr", "std::endl", "std::vector<"]
-            .iter()
-            .any(|marker| sample.contains(marker))
+        }) || [
+            "std::cout",
+            "std::cin",
+            "std::cerr",
+            "std::endl",
+            "std::vector<",
+        ]
+        .iter()
+        .any(|marker| sample.contains(marker))
         {
             return Self::Cpp;
         }
@@ -1006,13 +1012,20 @@ mod ui;
     fn search_tracks_utf8_columns_across_lines_and_bounds_previews() {
         let text = format!("{}x x\r\n\nюx\n", "я".repeat(400));
         let matches = find_all_matches(&text, &SearchQuery::plain("x")).unwrap();
-        let positions: Vec<_> = matches.iter().map(|found| (found.line, found.col)).collect();
+        let positions: Vec<_> = matches
+            .iter()
+            .map(|found| (found.line, found.col))
+            .collect();
         assert_eq!(positions, vec![(1, 401), (1, 403), (3, 2)]);
         assert_eq!(matches[0].line_text, format!("{}…", "я".repeat(200)));
         assert_eq!(matches[0].line_text, matches[1].line_text);
         assert_eq!(matches[2].line_text, "юx");
 
-        let line_end = SearchQuery { pattern: "$".into(), use_regex: true, case_sensitive: true };
+        let line_end = SearchQuery {
+            pattern: "$".into(),
+            use_regex: true,
+            case_sensitive: true,
+        };
         let matches = find_all_matches("text\n", &line_end).unwrap();
         assert_eq!((matches[0].line, matches[0].col), (1, 5));
         assert_eq!((matches[1].line, matches[1].col), (2, 1));
@@ -1039,8 +1052,14 @@ mod ui;
     fn standard_library_import_does_not_make_an_untitled_rust_file_cpp() {
         let rust = "use std::io;\nfn main() {}\n";
         let cpp = "int main() { std::cout << 1; }\n";
-        assert_eq!(SourceLanguage::from_path_and_text(None, rust), SourceLanguage::Rust);
-        assert_eq!(SourceLanguage::from_path_and_text(None, cpp), SourceLanguage::Cpp);
+        assert_eq!(
+            SourceLanguage::from_path_and_text(None, rust),
+            SourceLanguage::Rust
+        );
+        assert_eq!(
+            SourceLanguage::from_path_and_text(None, cpp),
+            SourceLanguage::Cpp
+        );
     }
 
     #[test]

@@ -50,9 +50,9 @@ pub fn pick_color_dialog(
     Group::set_current(None::<&Group>);
 
     let chrome = cfg.chrome_palette();
-    let panel_col = Color::from_rgb(chrome.panel_bg.0, chrome.panel_bg.1, chrome.panel_bg.2);
-    let text_col = Color::from_rgb(chrome.text_fg.0, chrome.text_fg.1, chrome.text_fg.2);
-    let surface_col = Color::from_rgb(
+    let panel_col = fltk_rgb(chrome.panel_bg.0, chrome.panel_bg.1, chrome.panel_bg.2);
+    let text_col = fltk_rgb(chrome.text_fg.0, chrome.text_fg.1, chrome.text_fg.2);
+    let surface_col = fltk_rgb(
         chrome.surface_bg.0,
         chrome.surface_bg.1,
         chrome.surface_bg.2,
@@ -376,8 +376,8 @@ pub fn confirm_unsaved_dialog(doc_name: &str, cfg: &EditorStyleConfig) -> Option
     Group::set_current(None::<&Group>);
 
     let chrome = cfg.chrome_palette();
-    let panel_col = Color::from_rgb(chrome.panel_bg.0, chrome.panel_bg.1, chrome.panel_bg.2);
-    let text_col = Color::from_rgb(chrome.text_fg.0, chrome.text_fg.1, chrome.text_fg.2);
+    let panel_col = fltk_rgb(chrome.panel_bg.0, chrome.panel_bg.1, chrome.panel_bg.2);
+    let text_col = fltk_rgb(chrome.text_fg.0, chrome.text_fg.1, chrome.text_fg.2);
 
     let mut win = Window::default()
         .with_size(460, 195)

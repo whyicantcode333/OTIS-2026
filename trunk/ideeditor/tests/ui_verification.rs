@@ -248,13 +248,19 @@ fn editor_tab_reacts_to_edits_themes_guides_and_keeps_style_buffer_in_sync() {
         bottom_panel.set_search_results(vec![found.clone()]);
         assert_eq!(bottom_panel.invalidate_search_context(Some((7, 0))), None);
         assert_eq!(bottom_panel.search_match_count(), 1);
-        assert_eq!(bottom_panel.invalidate_search_context(next_context), Some(7));
+        assert_eq!(
+            bottom_panel.invalidate_search_context(next_context),
+            Some(7)
+        );
         assert_eq!(bottom_panel.search_match_count(), 0);
         assert!(bottom_panel.next_search_match().is_none());
     }
     bottom_panel.set_search_context(7, 0, ideeditor::model::analyzer::SearchQuery::plain("fn"));
     bottom_panel.set_search_results(vec![found]);
-    assert_eq!(bottom_panel.invalidate_search_context(Some((7, 0))), Some(7));
+    assert_eq!(
+        bottom_panel.invalidate_search_context(Some((7, 0))),
+        Some(7)
+    );
     assert_eq!(bottom_panel.search_match_count(), 0);
 
     bottom_panel.update_info(3, 5, &[2, 7]);
@@ -427,6 +433,7 @@ fn editor_tab_reacts_to_edits_themes_guides_and_keeps_style_buffer_in_sync() {
         .find(|widget| widget.label().contains("F9"))
         .expect("one run control in the header");
     assert!(run.active());
+    assert!(!run.has_visible_focus());
     run.do_callback();
     assert!(matches!(receiver.recv(), Some(AppMsg::RunCurrent)));
 
@@ -438,6 +445,21 @@ fn editor_tab_reacts_to_edits_themes_guides_and_keeps_style_buffer_in_sync() {
     header.set_run_busy(false);
     assert!(run.active());
     assert!(run.label().contains("F9"));
+
+    // Проверяем, что чисто чёрный цвет текста `#000000` на светлой теме не превращается в `Color(0)`.
+    let mut pure_black_fg_light = EditorStyleConfig::from_preset(ThemePreset::PureWhite);
+    let plain_rule = pure_black_fg_light.rule(ideeditor::model::lexer::TokenCategory::Plain);
+    pure_black_fg_light.set_rule(
+        ideeditor::model::lexer::TokenCategory::Plain,
+        ideeditor::model::style_config::TokenStyleRule {
+            rgb: (0, 0, 0),
+            weight: plain_rule.weight,
+        },
+    );
+    let mut test_btn = Button::new(0, 0, 100, 28, "Тест");
+    style_button(&mut test_btn, &pure_black_fg_light);
+    assert_ne!(test_btn.label_color().bits(), 0);
+
     polish_win.hide();
 }
 

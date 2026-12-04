@@ -2,7 +2,7 @@ use fltk::{
     app,
     button::Button,
     dialog::{FileDialog, FileDialogAction, FileDialogOptions, FileDialogType},
-    enums::{Align, Color, Event, Font, FrameType, Key, Shortcut},
+    enums::{Align, Event, Font, FrameType, Key, Shortcut},
     frame::Frame,
     group::{Flex, FlexType, Group},
     menu::{MenuBar, MenuFlag},
@@ -57,14 +57,18 @@ use std::{
 const PANEL_SPLITTER_THICKNESS: i32 = 6;
 const LAYOUT_CONFIG_FILENAME: &str = "editor_layout.json";
 const INITIAL_WINDOW_WIDTH: i32 = 1180;
+const INITIAL_WINDOW_HEIGHT: i32 = 780;
 const MIN_SIDEBAR_WIDTH: i32 = 155;
 const MAX_SIDEBAR_WIDTH: i32 = 400;
+const MIN_BOTTOM_HEIGHT: i32 = 105;
+const MAX_BOTTOM_HEIGHT: i32 = 520;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 struct EditorLayout {
     sidebar_visible: bool,
     sidebar_width: i32,
+    bottom_height: i32,
 }
 
 impl Default for EditorLayout {
@@ -72,6 +76,7 @@ impl Default for EditorLayout {
         Self {
             sidebar_visible: false,
             sidebar_width: SIDEBAR_WIDTH,
+            bottom_height: BOTTOM_PANEL_HEIGHT,
         }
     }
 }
@@ -94,6 +99,11 @@ fn clamp_sidebar_width(width: i32, available: i32) -> i32 {
         MIN_SIDEBAR_WIDTH,
         (available - 320).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH),
     )
+}
+
+fn clamp_bottom_height(height: i32, available: i32) -> i32 {
+    let max_h = (available - IDE_TAB_BAR_HEIGHT - 110).clamp(MIN_BOTTOM_HEIGHT, MAX_BOTTOM_HEIGHT);
+    height.clamp(MIN_BOTTOM_HEIGHT, max_h)
 }
 const FILE_DIALOG_FILTER: &str =
     "Исходные файлы и текст\t*.{rs,c,cpp,cc,cxx,h,hpp,hh,py,pyw,txt,md,toml,json}\nВсе файлы\t*";
@@ -146,7 +156,7 @@ struct MainChromeWidgets<'a> {
     bottom_panel: &'a mut BottomPanel,
     status_row: &'a mut Flex,
     status_bar: &'a mut Frame,
-    status_corner: Option<&'a mut StatusCornerWidgets>,
+    status_corner: &'a mut StatusCornerWidgets,
     grip_color: &'a Rc<RefCell<(u8, u8, u8)>>,
     live_cfg: &'a Rc<RefCell<EditorStyleConfig>>,
 }
@@ -179,7 +189,7 @@ fn main() {
     let mut bottom_visible = false;
 
     let mut wind = Window::default()
-        .with_size(INITIAL_WINDOW_WIDTH, 780)
+        .with_size(INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT)
         .with_label("Rust Text Editor")
         .center_screen();
     wind.set_border(false);
@@ -404,7 +414,11 @@ fn main() {
         initial_layout.sidebar_width,
         INITIAL_WINDOW_WIDTH,
     )));
-    let bottom_height = Rc::new(Cell::new(BOTTOM_PANEL_HEIGHT));
+    let initial_work_height = INITIAL_WINDOW_HEIGHT - TITLEBAR_HEIGHT - 30;
+    let bottom_height = Rc::new(Cell::new(clamp_bottom_height(
+        initial_layout.bottom_height,
+        initial_work_height,
+    )));
 
     let mut center_row = Flex::default().with_type(FlexType::Row);
     center_row.set_pad(0);
@@ -496,8 +510,7 @@ fn main() {
                     sender.send(AppMsg::HideBottomPanel);
                     return;
                 }
-                let max_h = (work_drag.h() - IDE_TAB_BAR_HEIGHT - 110).max(120);
-                let clamped = raw_h.clamp(105, max_h);
+                let clamped = clamp_bottom_height(raw_h, work_drag.h());
                 if clamped != drag_h.get()
                     && let Some(bottom_root) = slot_drag.borrow().as_ref()
                 {
@@ -617,13 +630,22 @@ fn main() {
             bottom_panel: &mut bottom_panel,
             status_row: &mut status_row,
             status_bar: &mut status_bar,
-            status_corner: Some(&mut status_corner),
+            status_corner: &mut status_corner,
             grip_color: &grip_color,
             live_cfg: &live_cfg,
         };
         apply_main_chrome_theme(&style_config, &mut chrome);
     }
 
+    {
+        let last_win_size = Cell::new((INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT));
+        wind.resize_callback(move |_win, _x, _y, w, h| {
+            if last_win_size.get() != (w, h) {
+                last_win_size.set((w, h));
+                sender.send(AppMsg::WindowResized);
+            }
+        });
+    }
     wind.set_callback(move |_| {
         if app::event() == Event::Close {
             sender.send(AppMsg::AppExit);
@@ -741,6 +763,15 @@ fn main() {
                 }
                 AppMsg::ActivateTab(doc_id) => {
                     if workspace.get(doc_id).is_some() {
+                        if let Some(prev_id) = workspace.active_doc().map(|doc| doc.id)
+                            && let Some(prev_pos) = tabs_ui
+                                .iter()
+                                .find(|t| t.doc_id == prev_id)
+                                .map(|t| t.editor.insert_position())
+                            && let Some(prev_doc) = workspace.get_mut(prev_id)
+                        {
+                            prev_doc.cursor_pos = prev_pos;
+                        }
                         workspace.set_active(doc_id);
                         activate_tab_ui(&mut tabs, &mut tabs_ui, doc_id);
                         if let Some(tab) = tabs_ui.iter_mut().find(|t| t.doc_id == doc_id) {
@@ -748,6 +779,24 @@ fn main() {
                                 tab.editor.set_insert_position(cursor);
                             }
                             tab.refresh_cursor_decorations();
+                        }
+                    }
+                }
+                AppMsg::WindowResized => {
+                    if sidebar_visible {
+                        let clamped_w = clamp_sidebar_width(sidebar_width.get(), center_row.w());
+                        if clamped_w != sidebar_width.get() {
+                            sidebar_width.set(clamped_w);
+                            center_row.fixed(&sidebar.root, clamped_w);
+                            center_row.layout();
+                        }
+                    }
+                    if bottom_visible {
+                        let clamped_h = clamp_bottom_height(bottom_height.get(), work_area.h());
+                        if clamped_h != bottom_height.get() {
+                            bottom_height.set(clamped_h);
+                            work_area.fixed(&bottom_panel.root, clamped_h);
+                            work_area.layout();
                         }
                     }
                 }
@@ -766,13 +815,7 @@ fn main() {
                     }
                 }
                 AppMsg::BufferChanged(doc_id) => {
-                    process_buffer_change(
-                        doc_id,
-                        None,
-                        &mut workspace,
-                        &mut tabs_ui,
-                        &highlighter,
-                    );
+                    process_buffer_change(doc_id, None, &mut workspace, &mut tabs_ui, &highlighter);
                     tabs.redraw();
                 }
                 AppMsg::BufferEdited(doc_id, command) => {
@@ -1038,6 +1081,13 @@ fn main() {
                         && let Some(path) =
                             workspace.get(doc_id).and_then(|doc| doc.file_path.clone())
                     {
+                        show_bottom_panel(
+                            &mut work_area,
+                            &mut bottom_panel,
+                            &mut bottom_dock,
+                            &mut bottom_visible,
+                        );
+                        bottom_panel.show_info_mode();
                         build_states.insert(doc_id, BuildState::Running(path.clone()));
                         match runner.submit(RunRequest {
                             doc_id,
@@ -1046,13 +1096,6 @@ fn main() {
                             Ok(()) => running_doc_id = Some(doc_id),
                             Err(error) => {
                                 build_states.insert(doc_id, BuildState::Failed(error));
-                                show_bottom_panel(
-                                    &mut work_area,
-                                    &mut bottom_panel,
-                                    &mut bottom_dock,
-                                    &mut bottom_visible,
-                                );
-                                bottom_panel.show_info_mode();
                             }
                         }
                         console_doc_id = Some(doc_id);
@@ -1068,8 +1111,6 @@ fn main() {
                         if workspace.get(doc_id).is_none() {
                             continue;
                         }
-                        let reveal_output =
-                            !matches!(&response.result, Ok(output) if output.success);
                         let state = match response.result {
                             Ok(output) => BuildState::Finished(output),
                             Err(error) => BuildState::Failed(error),
@@ -1077,15 +1118,13 @@ fn main() {
                         build_states.insert(doc_id, state);
 
                         if workspace.active_doc().is_some_and(|doc| doc.id == doc_id) {
-                            if reveal_output {
-                                show_bottom_panel(
-                                    &mut work_area,
-                                    &mut bottom_panel,
-                                    &mut bottom_dock,
-                                    &mut bottom_visible,
-                                );
-                                bottom_panel.show_info_mode();
-                            }
+                            show_bottom_panel(
+                                &mut work_area,
+                                &mut bottom_panel,
+                                &mut bottom_dock,
+                                &mut bottom_visible,
+                            );
+                            bottom_panel.show_info_mode();
                             console_doc_id = Some(doc_id);
                             display_build_state(doc_id, &build_states, &mut bottom_panel);
                         }
@@ -1105,6 +1144,7 @@ fn main() {
                             &mut bottom_panel,
                             &mut status_row,
                             &mut status_bar,
+                            &mut status_corner,
                             &grip_color,
                             &live_cfg,
                             &mut tabs_ui,
@@ -1125,6 +1165,7 @@ fn main() {
                             &mut bottom_panel,
                             &mut status_row,
                             &mut status_bar,
+                            &mut status_corner,
                             &grip_color,
                             &live_cfg,
                             &mut tabs_ui,
@@ -1146,6 +1187,7 @@ fn main() {
                         &mut bottom_panel,
                         &mut status_row,
                         &mut status_bar,
+                        &mut status_corner,
                         &grip_color,
                         &live_cfg,
                         &mut tabs_ui,
@@ -1164,6 +1206,7 @@ fn main() {
                         &mut bottom_panel,
                         &mut status_row,
                         &mut status_bar,
+                        &mut status_corner,
                         &grip_color,
                         &live_cfg,
                         &mut tabs_ui,
@@ -1183,6 +1226,7 @@ fn main() {
                             &mut bottom_panel,
                             &mut status_row,
                             &mut status_bar,
+                            &mut status_corner,
                             &grip_color,
                             &live_cfg,
                             &mut tabs_ui,
@@ -1202,6 +1246,7 @@ fn main() {
                         &mut bottom_panel,
                         &mut status_row,
                         &mut status_bar,
+                        &mut status_corner,
                         &grip_color,
                         &live_cfg,
                         &mut tabs_ui,
@@ -1220,6 +1265,7 @@ fn main() {
                         &mut bottom_panel,
                         &mut status_row,
                         &mut status_bar,
+                        &mut status_corner,
                         &grip_color,
                         &live_cfg,
                         &mut tabs_ui,
@@ -1238,6 +1284,7 @@ fn main() {
                         &mut bottom_panel,
                         &mut status_row,
                         &mut status_bar,
+                        &mut status_corner,
                         &grip_color,
                         &live_cfg,
                         &mut tabs_ui,
@@ -1260,6 +1307,7 @@ fn main() {
                         &mut bottom_panel,
                         &mut status_row,
                         &mut status_bar,
+                        &mut status_corner,
                         &grip_color,
                         &live_cfg,
                         &mut tabs_ui,
@@ -1283,6 +1331,7 @@ fn main() {
                                 &mut bottom_panel,
                                 &mut status_row,
                                 &mut status_bar,
+                                &mut status_corner,
                                 &grip_color,
                                 &live_cfg,
                                 &mut tabs_ui,
@@ -1320,6 +1369,7 @@ fn main() {
                                     &mut bottom_panel,
                                     &mut status_row,
                                     &mut status_bar,
+                                    &mut status_corner,
                                     &grip_color,
                                     &live_cfg,
                                     &mut tabs_ui,
@@ -1369,6 +1419,7 @@ fn main() {
                         &mut bottom_panel,
                         &mut status_row,
                         &mut status_bar,
+                        &mut status_corner,
                         &grip_color,
                         &live_cfg,
                         &mut tabs_ui,
@@ -1387,6 +1438,7 @@ fn main() {
                         &mut bottom_panel,
                         &mut status_row,
                         &mut status_bar,
+                        &mut status_corner,
                         &grip_color,
                         &live_cfg,
                         &mut tabs_ui,
@@ -1425,6 +1477,7 @@ fn main() {
                             &mut bottom_panel,
                             &mut status_row,
                             &mut status_bar,
+                            &mut status_corner,
                             &grip_color,
                             &live_cfg,
                             &mut tabs_ui,
@@ -1456,6 +1509,7 @@ fn main() {
                             &mut bottom_panel,
                             &mut status_row,
                             &mut status_bar,
+                            &mut status_corner,
                             &grip_color,
                             &live_cfg,
                             &mut tabs_ui,
@@ -1483,6 +1537,7 @@ fn main() {
                             &mut bottom_panel,
                             &mut status_row,
                             &mut status_bar,
+                            &mut status_corner,
                             &grip_color,
                             &live_cfg,
                             &mut tabs_ui,
@@ -1547,6 +1602,7 @@ fn main() {
                         let layout = EditorLayout {
                             sidebar_visible,
                             sidebar_width: sidebar_width.get(),
+                            bottom_height: bottom_height.get(),
                         };
                         if layout != initial_layout
                             && let Err(error) = layout.save(layout_path)
@@ -1627,6 +1683,7 @@ fn apply_styles_from_main(
     bottom_panel: &mut BottomPanel,
     status_row: &mut Flex,
     status_bar: &mut Frame,
+    status_corner: &mut StatusCornerWidgets,
     grip_color: &Rc<RefCell<(u8, u8, u8)>>,
     live_cfg: &Rc<RefCell<EditorStyleConfig>>,
     tabs_ui: &mut [EditorTab],
@@ -1641,7 +1698,7 @@ fn apply_styles_from_main(
         bottom_panel,
         status_row,
         status_bar,
-        status_corner: None,
+        status_corner,
         grip_color,
         live_cfg,
     };
@@ -1651,15 +1708,15 @@ fn apply_styles_from_main(
 fn apply_main_chrome_theme(cfg: &EditorStyleConfig, chrome_ui: &mut MainChromeWidgets<'_>) {
     *chrome_ui.live_cfg.borrow_mut() = cfg.clone();
     let chrome = cfg.chrome_palette();
-    let panel = Color::from_rgb(chrome.panel_bg.0, chrome.panel_bg.1, chrome.panel_bg.2);
-    let text = Color::from_rgb(chrome.text_fg.0, chrome.text_fg.1, chrome.text_fg.2);
-    let muted = Color::from_rgb(chrome.muted_fg.0, chrome.muted_fg.1, chrome.muted_fg.2);
-    let accent = Color::from_rgb(
+    let panel = fltk_rgb(chrome.panel_bg.0, chrome.panel_bg.1, chrome.panel_bg.2);
+    let text = fltk_rgb(chrome.text_fg.0, chrome.text_fg.1, chrome.text_fg.2);
+    let muted = fltk_rgb(chrome.muted_fg.0, chrome.muted_fg.1, chrome.muted_fg.2);
+    let accent = fltk_rgb(
         chrome.accent_rgb.0,
         chrome.accent_rgb.1,
         chrome.accent_rgb.2,
     );
-    let strip = Color::from_rgb(
+    let strip = fltk_rgb(
         chrome.tab_strip_bg.0,
         chrome.tab_strip_bg.1,
         chrome.tab_strip_bg.2,
@@ -1680,10 +1737,11 @@ fn apply_main_chrome_theme(cfg: &EditorStyleConfig, chrome_ui: &mut MainChromeWi
     chrome_ui.sidebar.apply_theme(cfg);
     chrome_ui.bottom_panel.apply_theme(cfg);
     chrome_ui.status_bar.set_label_color(text);
-    if let Some(corner) = chrome_ui.status_corner.as_deref_mut() {
-        corner.language_label.set_label_color(muted);
-        style_button(&mut corner.console_btn, cfg);
-    }
+    chrome_ui
+        .status_corner
+        .language_label
+        .set_label_color(muted);
+    style_button(&mut chrome_ui.status_corner.console_btn, cfg);
     *chrome_ui.grip_color.borrow_mut() = chrome.muted_fg;
     chrome_ui.status_row.redraw();
 }
@@ -2304,8 +2362,14 @@ fn refresh_workspace_ui(
         .find(|tab| tab.doc_id == doc.id)
         .map(EditorTab::cursor_line_col)
         .unwrap_or((1, 1));
-    status_bar.set_label(&format!("Стр. {line} : {column}"));
-    status_bar.set_tooltip(&doc.status_bar_text());
+    let avail_status_w = if status_bar.w() > 120 {
+        status_bar.w()
+    } else {
+        (wind.w() - 280).max(240)
+    };
+    let max_path_chars = ((avail_status_w - 430).max(168) / 7) as usize;
+    status_bar.set_label(&doc.status_bar_line(line, column, max_path_chars));
+    status_bar.set_tooltip(&doc.status_bar_line(line, column, usize::MAX));
 
     let lang = SourceLanguage::from_path_and_text(doc.file_path.as_deref(), &doc.current_content);
     status_corner.language_label.set_label(lang.status_label());
@@ -2453,16 +2517,19 @@ mod tests {
     }
 
     #[test]
-    fn layout_remembers_sidebar_visibility_and_width() {
+    fn layout_remembers_sidebar_and_bottom_panel_dimensions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(LAYOUT_CONFIG_FILENAME);
         let original = EditorLayout {
             sidebar_visible: true,
             sidebar_width: 285,
+            bottom_height: 310,
         };
         original.save(&path).unwrap();
         assert_eq!(EditorLayout::load(&path), original);
         assert_eq!(clamp_sidebar_width(900, 720), 400);
         assert_eq!(clamp_sidebar_width(-10, 720), MIN_SIDEBAR_WIDTH);
+        assert_eq!(clamp_bottom_height(900, 700), MAX_BOTTOM_HEIGHT);
+        assert_eq!(clamp_bottom_height(-20, 700), MIN_BOTTOM_HEIGHT);
     }
 }

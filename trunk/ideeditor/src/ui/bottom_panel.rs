@@ -8,7 +8,7 @@ use crate::{
         editor_tab::AppMsg,
         theme::{
             configure_frameless_os_window, contain_wheel_scroll, draw_frameless_window_border,
-            guard_wheel_outside, style_button,
+            fltk_rgb, guard_wheel_outside, style_button,
         },
         titlebar::{CustomTitleBar, TITLEBAR_HEIGHT},
     },
@@ -17,7 +17,7 @@ use fltk::{
     app,
     browser::HoldBrowser,
     button::{Button, CheckButton},
-    enums::{Align, CallbackTrigger, Color, Font, FrameType, Key},
+    enums::{Align, CallbackTrigger, Font, FrameType, Key},
     frame::Frame,
     group::{Flex, FlexType, Group},
     input::Input,
@@ -95,12 +95,14 @@ impl BottomPanel {
         let mut search_mode_button = Button::default().with_label("Поиск / замена");
         search_mode_button.set_tooltip("Открыть поиск и замену (Ctrl+F)");
         search_mode_button.emit(sender, AppMsg::ShowSearchPanel);
-        header.fixed(&search_mode_button, 118);
+        header.fixed(&search_mode_button, 132);
 
-        let mut info_mode_button = Button::default().with_label("Вывод");
-        info_mode_button.set_tooltip("Показать вывод программы и точки останова");
+        let mut info_mode_button = Button::default().with_label("Инфо / Вывод");
+        info_mode_button.set_tooltip(
+            "Режим информации: координаты курсора, точки останова, логи и вывод сборки",
+        );
         info_mode_button.emit(sender, AppMsg::ShowInfoPanel);
-        header.fixed(&info_mode_button, 78);
+        header.fixed(&info_mode_button, 118);
 
         let _header_spacer = Frame::default();
 
@@ -523,10 +525,14 @@ impl BottomPanel {
             "✗ Сборка или запуск завершились с ошибкой"
         };
         self.append_log(state, None);
+        let exit_code_str = match output.status_code {
+            Some(code) => code.to_string(),
+            None => "прерван".to_string(),
+        };
         self.append_log(
             &format!(
-                "Код возврата: {:?} | Время: {} мс",
-                output.status_code, output.duration_ms
+                "Код возврата: {} | Время: {} мс",
+                exit_code_str, output.duration_ms
             ),
             None,
         );
@@ -537,18 +543,18 @@ impl BottomPanel {
             }
         }
 
-        self.append_log(&format!("\nКоманда:\n{}", output.command), None);
-        if !output.stdout.is_empty() {
+        let stdout_clean = output.stdout.trim_end_matches(['\r', '\n']);
+        if !stdout_clean.is_empty() {
             self.append_log("\n── stdout ──", None);
-            self.append_log(&output.stdout, None);
+            self.append_log(stdout_clean, None);
         }
-        if !output.stderr.is_empty() {
+        let stderr_clean = output.stderr.trim_end_matches(['\r', '\n']);
+        if !stderr_clean.is_empty() {
             self.append_log("\n── stderr ──", None);
-            self.append_log(&output.stderr, None);
+            self.append_log(stderr_clean, None);
         }
-        if !output.diagnostics.is_empty() {
-            self.console_browser.top_line(1);
-        }
+        self.append_log(&format!("\n── команда ──\n{}", output.command), None);
+        self.console_browser.top_line(1);
     }
 
     pub fn selected_console_target(&self) -> Option<NavigationTarget> {
@@ -571,15 +577,15 @@ impl BottomPanel {
 
     pub fn apply_theme(&mut self, cfg: &EditorStyleConfig) {
         let chrome = cfg.chrome_palette();
-        let panel = Color::from_rgb(chrome.panel_bg.0, chrome.panel_bg.1, chrome.panel_bg.2);
-        let surface = Color::from_rgb(
+        let panel = fltk_rgb(chrome.panel_bg.0, chrome.panel_bg.1, chrome.panel_bg.2);
+        let surface = fltk_rgb(
             chrome.surface_bg.0,
             chrome.surface_bg.1,
             chrome.surface_bg.2,
         );
-        let text = Color::from_rgb(chrome.text_fg.0, chrome.text_fg.1, chrome.text_fg.2);
-        let muted = Color::from_rgb(chrome.muted_fg.0, chrome.muted_fg.1, chrome.muted_fg.2);
-        let accent = Color::from_rgb(
+        let text = fltk_rgb(chrome.text_fg.0, chrome.text_fg.1, chrome.text_fg.2);
+        let muted = fltk_rgb(chrome.muted_fg.0, chrome.muted_fg.1, chrome.muted_fg.2);
+        let accent = fltk_rgb(
             chrome.accent_rgb.0,
             chrome.accent_rgb.1,
             chrome.accent_rgb.2,
@@ -614,7 +620,7 @@ impl BottomPanel {
             input.set_selection_color(accent);
         }
 
-        let neon = Color::from_rgb(chrome.neon_rgb.0, chrome.neon_rgb.1, chrome.neon_rgb.2);
+        let neon = fltk_rgb(chrome.neon_rgb.0, chrome.neon_rgb.1, chrome.neon_rgb.2);
         for check in [&mut self.regex_check, &mut self.case_check] {
             check.set_color(surface);
             check.set_selection_color(neon);
@@ -667,8 +673,8 @@ pub fn confirm_replace_dialog(
 ) -> ReplaceDecision {
     Group::set_current(None::<&Group>);
     let chrome = cfg.chrome_palette();
-    let panel = Color::from_rgb(chrome.panel_bg.0, chrome.panel_bg.1, chrome.panel_bg.2);
-    let text = Color::from_rgb(chrome.text_fg.0, chrome.text_fg.1, chrome.text_fg.2);
+    let panel = fltk_rgb(chrome.panel_bg.0, chrome.panel_bg.1, chrome.panel_bg.2);
+    let text = fltk_rgb(chrome.text_fg.0, chrome.text_fg.1, chrome.text_fg.2);
 
     let mut window = Window::default()
         .with_size(650, 205)

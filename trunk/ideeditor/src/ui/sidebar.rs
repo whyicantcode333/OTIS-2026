@@ -5,14 +5,14 @@ use crate::{
     },
     ui::{
         editor_tab::AppMsg,
-        theme::{contain_wheel_scroll, guard_wheel_outside, style_button},
+        theme::{contain_wheel_scroll, fltk_rgb, guard_wheel_outside, style_button},
     },
 };
 use fltk::{
     app,
     browser::HoldBrowser,
     button::Button,
-    enums::{Align, Color, Font, FrameType},
+    enums::{Align, Font, FrameType},
     frame::Frame,
     group::{Flex, FlexType},
     prelude::*,
@@ -140,15 +140,15 @@ impl CodeSidebar {
 
     pub fn apply_theme(&mut self, cfg: &EditorStyleConfig) {
         let chrome = cfg.chrome_palette();
-        let panel = Color::from_rgb(chrome.panel_bg.0, chrome.panel_bg.1, chrome.panel_bg.2);
-        let surface = Color::from_rgb(
+        let panel = fltk_rgb(chrome.panel_bg.0, chrome.panel_bg.1, chrome.panel_bg.2);
+        let surface = fltk_rgb(
             chrome.surface_bg.0,
             chrome.surface_bg.1,
             chrome.surface_bg.2,
         );
-        let text = Color::from_rgb(chrome.text_fg.0, chrome.text_fg.1, chrome.text_fg.2);
-        let muted = Color::from_rgb(chrome.muted_fg.0, chrome.muted_fg.1, chrome.muted_fg.2);
-        let accent = Color::from_rgb(
+        let text = fltk_rgb(chrome.text_fg.0, chrome.text_fg.1, chrome.text_fg.2);
+        let muted = fltk_rgb(chrome.muted_fg.0, chrome.muted_fg.1, chrome.muted_fg.2);
+        let accent = fltk_rgb(
             chrome.accent_rgb.0,
             chrome.accent_rgb.1,
             chrome.accent_rgb.2,

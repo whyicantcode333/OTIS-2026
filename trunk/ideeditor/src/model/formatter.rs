@@ -289,9 +289,7 @@ fn update_python_quote_state(line: &str, quote: &mut Option<PythonQuote>) {
                 i += 2;
                 continue;
             }
-            if byte == open.delimiter
-                && (!open.triple || bytes[i..].starts_with(&[byte; 3]))
-            {
+            if byte == open.delimiter && (!open.triple || bytes[i..].starts_with(&[byte; 3])) {
                 *quote = None;
                 i += if open.triple { 3 } else { 1 };
                 continue;
@@ -300,7 +298,10 @@ fn update_python_quote_state(line: &str, quote: &mut Option<PythonQuote>) {
             break;
         } else if matches!(byte, b'"' | b'\'') {
             let triple = bytes[i..].starts_with(&[byte; 3]);
-            *quote = Some(PythonQuote { delimiter: byte, triple });
+            *quote = Some(PythonQuote {
+                delimiter: byte,
+                triple,
+            });
             i += if triple { 3 } else { 1 };
             continue;
         }
@@ -355,8 +356,12 @@ mod tests {
     #[test]
     fn preserves_trailing_spaces_inside_multiline_strings() {
         for (opening, closing) in [("r#\"", "\"#"), ("\"", "\"")] {
-            let input = format!("fn main() {{\nlet text = {opening}first  \n  \nsecond\t \nlast{closing};  \n}}\n");
-            let expected = format!("fn main() {{\n    let text = {opening}first  \n  \nsecond\t \nlast{closing};\n}}\n");
+            let input = format!(
+                "fn main() {{\nlet text = {opening}first  \n  \nsecond\t \nlast{closing};  \n}}\n"
+            );
+            let expected = format!(
+                "fn main() {{\n    let text = {opening}first  \n  \nsecond\t \nlast{closing};\n}}\n"
+            );
             assert_eq!(format_rust_code(&input), expected);
         }
     }

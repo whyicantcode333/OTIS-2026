@@ -733,7 +733,6 @@ impl CustomTitleBar {
                 fltk_rgb(ar, ag, ab),
                 0.78,
             ));
-            button.set_visible_focus();
         }
         self.dots_widget.redraw();
         self.drag_widget.redraw();

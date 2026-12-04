@@ -174,6 +174,27 @@ impl Document {
         )
     }
 
+    /// Полная строка состояния по ТЗ: путь к открытому файлу, количество строк,
+    /// кодировка (`UTF-8`) и текущие координаты курсора (`Стр`, `Стб`).
+    /// Если путь слишком длинный для текущей ширины окна (`max_path_chars`),
+    /// аккуратно сокращает его среднюю часть (`...`), сохраняя видимыми кодировку и координаты.
+    pub fn status_bar_line(&self, line: usize, column: usize, max_path_chars: usize) -> String {
+        let raw_path = self
+            .file_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "[Новый несохранённый файл]".to_string());
+        let shown_path = compact_path_middle(&raw_path, max_path_chars);
+        format!(
+            " Файл: {}   |   Строк: {}   |   Кодировка: {}   |   Стр: {}, Стб: {}",
+            shown_path,
+            self.line_count(),
+            self.encoding,
+            line,
+            column
+        )
+    }
+
     /// Подсчитывает количество строк в текущем тексте (минимум 1 строка даже для пустого файла).
     pub fn line_count(&self) -> usize {
         if self.current_content.is_empty() {
@@ -209,6 +230,23 @@ impl Document {
         self.breakpoints
             .retain(|line| *line >= 1 && *line <= last_line);
     }
+}
+
+/// Аккуратно сокращает середину сверхдлинного пути (`C:\Users\...\ideeditor\src\main.rs`),
+/// сохраняя начало пути и имя файла в конце.
+fn compact_path_middle(path: &str, max_chars: usize) -> String {
+    let total = path.chars().count();
+    if total <= max_chars {
+        return path.to_string();
+    }
+    let budget = max_chars.max(12);
+    let ellipsis = "...";
+    let keep = budget.saturating_sub(ellipsis.len());
+    let head_len = (keep * 2 / 5).max(3);
+    let tail_len = keep.saturating_sub(head_len).max(5);
+    let head: String = path.chars().take(head_len).collect();
+    let tail: String = path.chars().skip(total.saturating_sub(tail_len)).collect();
+    format!("{head}{ellipsis}{tail}")
 }
 
 /// Переносит маркеры в сохранившемся тексте до и после изменённого диапазона.
@@ -500,5 +538,34 @@ mod tests {
         doc.toggle_breakpoint(12);
         doc.clamp_breakpoints(5);
         assert_eq!(doc.sorted_breakpoints(), vec![2]);
+    }
+
+    #[test]
+    fn status_bar_line_displays_path_lines_utf8_and_cursor_coordinates() {
+        let mut doc = Document::new_empty(1, 1);
+        let empty_status = doc.status_bar_line(1, 1, 68);
+        assert!(empty_status.contains("[Новый несохранённый файл]"));
+        assert!(empty_status.contains("Строк: 1"));
+        assert!(empty_status.contains("Кодировка: UTF-8"));
+        assert!(empty_status.contains("Стр: 1, Стб: 1"));
+
+        doc.file_path = Some(PathBuf::from("src/main.rs"));
+        doc.update_text("fn main() {\n    println!(\"hi\");\n}".to_string());
+        let file_status = doc.status_bar_line(2, 5, 68);
+        assert!(file_status.contains("src/main.rs"));
+        assert!(file_status.contains("Строк: 3"));
+        assert!(file_status.contains("Кодировка: UTF-8"));
+        assert!(file_status.contains("Стр: 2, Стб: 5"));
+
+        // При очень длинном пути и узком окне середина пути сокращается через `...`,
+        // но имя файла, кодировка UTF-8 и координаты курсора остаются на месте.
+        doc.file_path = Some(PathBuf::from(
+            "/very/deeply/nested/university/workspace/project/ideeditor/src/ui/bottom_panel.rs",
+        ));
+        let compact = doc.status_bar_line(14, 9, 28);
+        assert!(compact.contains("..."));
+        assert!(compact.contains("bottom_panel.rs"));
+        assert!(compact.contains("Кодировка: UTF-8"));
+        assert!(compact.contains("Стр: 14, Стб: 9"));
     }
 }

@@ -33,6 +33,7 @@ pub enum AppMsg {
     CloseActiveTab,
     CloseTab(usize),
     ActivateTab(usize),
+    WindowResized,
     AppExit,
     TabSwitched,
     BufferChanged(usize),

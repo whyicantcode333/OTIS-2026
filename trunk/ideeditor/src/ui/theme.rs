@@ -1276,17 +1276,17 @@ pub fn style_button(btn: &mut Button, cfg: &EditorStyleConfig) {
     btn.clear_visible_focus();
     btn.set_frame(LIQUID_GLASS_UP_BOX);
     btn.set_down_frame(LIQUID_GLASS_DOWN_BOX);
-    btn.set_color(Color::from_rgb(
+    btn.set_color(fltk_rgb(
         chrome.surface_bg.0,
         chrome.surface_bg.1,
         chrome.surface_bg.2,
     ));
-    btn.set_selection_color(Color::from_rgb(
+    btn.set_selection_color(fltk_rgb(
         chrome.accent_rgb.0,
         chrome.accent_rgb.1,
         chrome.accent_rgb.2,
     ));
-    btn.set_label_color(Color::from_rgb(
+    btn.set_label_color(fltk_rgb(
         chrome.text_fg.0,
         chrome.text_fg.1,
         chrome.text_fg.2,
@@ -1351,17 +1351,17 @@ pub fn style_button(btn: &mut Button, cfg: &EditorStyleConfig) {
 /// Стилизует выпадающий список `Choice` под активную палитру и UI-скин.
 pub fn style_choice(choice: &mut Choice, cfg: &EditorStyleConfig) {
     let chrome = cfg.chrome_palette();
-    let fg = Color::from_rgb(chrome.text_fg.0, chrome.text_fg.1, chrome.text_fg.2);
+    let fg = fltk_rgb(chrome.text_fg.0, chrome.text_fg.1, chrome.text_fg.2);
     choice.clear_visible_focus();
     choice.set_frame(button_frame_for_skin(cfg.ui_skin));
-    choice.set_color(Color::from_rgb(
+    choice.set_color(fltk_rgb(
         chrome.surface_bg.0,
         chrome.surface_bg.1,
         chrome.surface_bg.2,
     ));
     choice.set_text_color(fg);
     choice.set_label_color(fg);
-    choice.set_selection_color(Color::from_rgb(
+    choice.set_selection_color(fltk_rgb(
         chrome.accent_rgb.0,
         chrome.accent_rgb.1,
         chrome.accent_rgb.2,
@@ -1550,7 +1550,7 @@ pub fn style_slider_accent(
 ) {
     let chrome = cfg.chrome_palette();
     let skin = cfg.ui_skin;
-    let surf_col = Color::from_rgb(
+    let surf_col = fltk_rgb(
         chrome.surface_bg.0,
         chrome.surface_bg.1,
         chrome.surface_bg.2,
@@ -1559,8 +1559,8 @@ pub fn style_slider_accent(
 
     slider.set_frame(FrameType::NoBox);
     slider.set_color(surf_col);
-    slider.set_selection_color(Color::from_rgb(active_col.0, active_col.1, active_col.2));
-    slider.set_text_color(Color::from_rgb(
+    slider.set_selection_color(fltk_rgb(active_col.0, active_col.1, active_col.2));
+    slider.set_text_color(fltk_rgb(
         chrome.text_fg.0,
         chrome.text_fg.1,
         chrome.text_fg.2,
