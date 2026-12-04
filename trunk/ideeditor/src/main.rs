@@ -20,15 +20,15 @@ use ideeditor::{
         document::Workspace,
         formatter::{format_python_code, format_rust_code},
         history::TextEditCommand,
-        runner::{BackgroundRunner, RunOutput, RunRequest, find_cargo_manifest},
+        runner::{BackgroundRunner, RunOutput, RunRequest},
         style_config::{
             DEFAULT_CONFIG_FILENAME, EditorStyleConfig, ThemePreset, TokenStyleRule, UiSkin,
         },
     },
     ui::{
         bottom_panel::{
-            BOTTOM_PANEL_HEIGHT, BottomPanel, NavigationTarget, ReplaceDecision,
-            confirm_replace_dialog,
+            BOTTOM_PANEL_HEIGHT, BOTTOM_PANEL_INFO_MIN_HEIGHT, BottomPanel, NavigationTarget,
+            ReplaceDecision, confirm_replace_dialog,
         },
         color_picker::{confirm_unsaved_dialog, pick_color_dialog},
         editor_tab::{AppMsg, EditorTab},
@@ -58,9 +58,10 @@ const PANEL_SPLITTER_THICKNESS: i32 = 6;
 const LAYOUT_CONFIG_FILENAME: &str = "editor_layout.json";
 const INITIAL_WINDOW_WIDTH: i32 = 1180;
 const INITIAL_WINDOW_HEIGHT: i32 = 780;
+const MIN_WINDOW_WIDTH: i32 = 720;
+const MIN_WINDOW_HEIGHT: i32 = 410;
 const MIN_SIDEBAR_WIDTH: i32 = 155;
 const MAX_SIDEBAR_WIDTH: i32 = 400;
-const MIN_BOTTOM_HEIGHT: i32 = 105;
 const MAX_BOTTOM_HEIGHT: i32 = 520;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -101,9 +102,10 @@ fn clamp_sidebar_width(width: i32, available: i32) -> i32 {
     )
 }
 
-fn clamp_bottom_height(height: i32, available: i32) -> i32 {
-    let max_h = (available - IDE_TAB_BAR_HEIGHT - 110).clamp(MIN_BOTTOM_HEIGHT, MAX_BOTTOM_HEIGHT);
-    height.clamp(MIN_BOTTOM_HEIGHT, max_h)
+fn clamp_bottom_height(height: i32, available: i32, minimum: i32) -> i32 {
+    let max_h = (available - IDE_TAB_BAR_HEIGHT - 110)
+        .clamp(BOTTOM_PANEL_INFO_MIN_HEIGHT, MAX_BOTTOM_HEIGHT);
+    height.clamp(minimum.min(max_h), max_h)
 }
 const FILE_DIALOG_FILTER: &str =
     "Исходные файлы и текст\t*.{rs,c,cpp,cc,cxx,h,hpp,hh,py,pyw,txt,md,toml,json}\nВсе файлы\t*";
@@ -183,6 +185,7 @@ fn main() {
     let mut tabs_ui: Vec<EditorTab> = Vec::new();
     let mut build_states: HashMap<usize, BuildState> = HashMap::new();
     let mut running_doc_id = None;
+    let mut defer_run_error_reveal = false;
     let layout_path = Path::new(LAYOUT_CONFIG_FILENAME);
     let initial_layout = EditorLayout::load(layout_path);
     let mut sidebar_visible = initial_layout.sidebar_visible;
@@ -194,7 +197,7 @@ fn main() {
         .center_screen();
     wind.set_border(false);
     wind.make_resizable(true);
-    wind.size_range(720, 400, 0, 0);
+    wind.size_range(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, 0, 0);
 
     let mut outer = Flex::default_fill().with_type(FlexType::Column);
     outer.set_margins(1, 1, 1, 1);
@@ -418,7 +421,9 @@ fn main() {
     let bottom_height = Rc::new(Cell::new(clamp_bottom_height(
         initial_layout.bottom_height,
         initial_work_height,
+        BOTTOM_PANEL_INFO_MIN_HEIGHT,
     )));
+    let bottom_minimum = Rc::new(Cell::new(BOTTOM_PANEL_INFO_MIN_HEIGHT));
 
     let mut center_row = Flex::default().with_type(FlexType::Row);
     center_row.set_pad(0);
@@ -428,7 +433,7 @@ fn main() {
 
     // Интерактивный вертикальный разделитель `↔` для изменения ширины панели «Структура кода»
     let mut sidebar_splitter = {
-        let cur_w = Rc::clone(&sidebar_width);
+        let sidebar_size = sidebar.root.clone();
         let drag_w = Rc::clone(&sidebar_width);
         let reset_w = Rc::clone(&sidebar_width);
         let mut center_drag = center_row.clone();
@@ -441,14 +446,14 @@ fn main() {
             &wind,
             SplitterAxis::Vertical,
             Rc::clone(&live_cfg),
-            move || cur_w.get(),
+            move || sidebar_size.w(),
             move |raw_w| {
                 if raw_w < 75 {
                     sender.send(AppMsg::ToggleSidebar);
                     return;
                 }
                 let clamped = clamp_sidebar_width(raw_w, center_drag.w());
-                if clamped != drag_w.get() {
+                if clamped != sidebar_drag.w() {
                     drag_w.set(clamped);
                     center_drag.fixed(&sidebar_drag, clamped);
                     center_drag.layout();
@@ -457,7 +462,8 @@ fn main() {
             },
             move || {
                 reset_w.set(SIDEBAR_WIDTH);
-                center_reset.fixed(&sidebar_reset, SIDEBAR_WIDTH);
+                let width = clamp_sidebar_width(SIDEBAR_WIDTH, center_reset.w());
+                center_reset.fixed(&sidebar_reset, width);
                 center_reset.layout();
                 win_reset.redraw();
             },
@@ -491,9 +497,11 @@ fn main() {
     // 3. Интерактивный горизонтальный разделитель `↕` для изменения высоты нижней консоли / поиска
     let bottom_root_slot: Rc<RefCell<Option<Flex>>> = Rc::new(RefCell::new(None));
     let bottom_splitter = {
-        let cur_h = Rc::clone(&bottom_height);
+        let slot_size = Rc::clone(&bottom_root_slot);
         let drag_h = Rc::clone(&bottom_height);
         let reset_h = Rc::clone(&bottom_height);
+        let min_drag = Rc::clone(&bottom_minimum);
+        let min_reset = Rc::clone(&bottom_minimum);
         let slot_drag = Rc::clone(&bottom_root_slot);
         let slot_reset = Rc::clone(&bottom_root_slot);
         let mut work_drag = work_area.clone();
@@ -504,15 +512,15 @@ fn main() {
             &wind,
             SplitterAxis::Horizontal,
             Rc::clone(&live_cfg),
-            move || cur_h.get(),
+            move || slot_size.borrow().as_ref().map_or(0, WidgetExt::h),
             move |raw_h| {
                 if raw_h < 65 {
                     sender.send(AppMsg::HideBottomPanel);
                     return;
                 }
-                let clamped = clamp_bottom_height(raw_h, work_drag.h());
-                if clamped != drag_h.get()
-                    && let Some(bottom_root) = slot_drag.borrow().as_ref()
+                let clamped = clamp_bottom_height(raw_h, work_drag.h(), min_drag.get());
+                if let Some(bottom_root) = slot_drag.borrow().as_ref()
+                    && clamped != bottom_root.h()
                 {
                     drag_h.set(clamped);
                     work_drag.fixed(bottom_root, clamped);
@@ -523,7 +531,9 @@ fn main() {
             move || {
                 if let Some(bottom_root) = slot_reset.borrow().as_ref() {
                     reset_h.set(BOTTOM_PANEL_HEIGHT);
-                    work_reset.fixed(bottom_root, BOTTOM_PANEL_HEIGHT);
+                    let height =
+                        clamp_bottom_height(BOTTOM_PANEL_HEIGHT, work_reset.h(), min_reset.get());
+                    work_reset.fixed(bottom_root, height);
                     work_reset.layout();
                     win_reset.redraw();
                 }
@@ -566,7 +576,8 @@ fn main() {
     status_console_btn.emit(sender, AppMsg::ToggleTerminalCorner);
     status_row.fixed(&status_console_btn, 126);
 
-    let (resize_grip, grip_color) = create_resize_grip(&wind, &style_config);
+    let (resize_grip, grip_color) =
+        create_resize_grip(&wind, &style_config, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
     status_row.fixed(&resize_grip, 18);
     status_row.end();
     outer.fixed(&status_row, 28);
@@ -578,6 +589,7 @@ fn main() {
 
     outer.end();
     wind.end();
+    outer.layout();
     set_sidebar_visible(
         &mut center_row,
         &mut sidebar,
@@ -785,18 +797,9 @@ fn main() {
                 AppMsg::WindowResized => {
                     if sidebar_visible {
                         let clamped_w = clamp_sidebar_width(sidebar_width.get(), center_row.w());
-                        if clamped_w != sidebar_width.get() {
-                            sidebar_width.set(clamped_w);
+                        if clamped_w != sidebar.root.w() {
                             center_row.fixed(&sidebar.root, clamped_w);
                             center_row.layout();
-                        }
-                    }
-                    if bottom_visible {
-                        let clamped_h = clamp_bottom_height(bottom_height.get(), work_area.h());
-                        if clamped_h != bottom_height.get() {
-                            bottom_height.set(clamped_h);
-                            work_area.fixed(&bottom_panel.root, clamped_h);
-                            work_area.layout();
                         }
                     }
                 }
@@ -932,6 +935,9 @@ fn main() {
                 }
                 AppMsg::ToggleBottomPanel => {
                     bottom_visible = !bottom_visible;
+                    if !bottom_visible {
+                        defer_run_error_reveal = true;
+                    }
                     set_bottom_visible(
                         &mut work_area,
                         &mut bottom_panel,
@@ -952,6 +958,7 @@ fn main() {
                         bottom_panel.show_info_mode();
                     } else {
                         bottom_visible = false;
+                        defer_run_error_reveal = true;
                         set_bottom_visible(
                             &mut work_area,
                             &mut bottom_panel,
@@ -962,6 +969,7 @@ fn main() {
                 }
                 AppMsg::HideBottomPanel => {
                     bottom_visible = false;
+                    defer_run_error_reveal = true;
                     set_bottom_visible(&mut work_area, &mut bottom_panel, &mut bottom_dock, false);
                 }
                 AppMsg::ShowSearchPanel => {
@@ -1081,13 +1089,7 @@ fn main() {
                         && let Some(path) =
                             workspace.get(doc_id).and_then(|doc| doc.file_path.clone())
                     {
-                        show_bottom_panel(
-                            &mut work_area,
-                            &mut bottom_panel,
-                            &mut bottom_dock,
-                            &mut bottom_visible,
-                        );
-                        bottom_panel.show_info_mode();
+                        defer_run_error_reveal = false;
                         build_states.insert(doc_id, BuildState::Running(path.clone()));
                         match runner.submit(RunRequest {
                             doc_id,
@@ -1096,6 +1098,15 @@ fn main() {
                             Ok(()) => running_doc_id = Some(doc_id),
                             Err(error) => {
                                 build_states.insert(doc_id, BuildState::Failed(error));
+                                if !bottom_visible {
+                                    show_bottom_panel(
+                                        &mut work_area,
+                                        &mut bottom_panel,
+                                        &mut bottom_dock,
+                                        &mut bottom_visible,
+                                    );
+                                    bottom_panel.show_info_mode();
+                                }
                             }
                         }
                         console_doc_id = Some(doc_id);
@@ -1115,16 +1126,20 @@ fn main() {
                             Ok(output) => BuildState::Finished(output),
                             Err(error) => BuildState::Failed(error),
                         };
+                        let failed =
+                            !matches!(&state, BuildState::Finished(output) if output.success);
                         build_states.insert(doc_id, state);
 
                         if workspace.active_doc().is_some_and(|doc| doc.id == doc_id) {
-                            show_bottom_panel(
-                                &mut work_area,
-                                &mut bottom_panel,
-                                &mut bottom_dock,
-                                &mut bottom_visible,
-                            );
-                            bottom_panel.show_info_mode();
+                            if failed && !bottom_visible && !defer_run_error_reveal {
+                                show_bottom_panel(
+                                    &mut work_area,
+                                    &mut bottom_panel,
+                                    &mut bottom_dock,
+                                    &mut bottom_visible,
+                                );
+                                bottom_panel.show_info_mode();
+                            }
                             console_doc_id = Some(doc_id);
                             display_build_state(doc_id, &build_states, &mut bottom_panel);
                         }
@@ -1642,6 +1657,18 @@ fn main() {
         }
         console_doc_id = active_console_doc;
 
+        // Apply the mode and viewport constraints without overwriting the preferred height.
+        let minimum = bottom_panel.min_height();
+        bottom_minimum.set(minimum);
+        if bottom_visible {
+            let height = clamp_bottom_height(bottom_height.get(), work_area.h(), minimum);
+            if height != bottom_panel.root.h() {
+                work_area.fixed(&bottom_panel.root, height);
+                work_area.layout();
+                work_area.redraw();
+            }
+        }
+
         titlebar.set_run_busy(running_doc_id.is_some());
         let output_label = match active_console_doc.and_then(|id| build_states.get(&id)) {
             Some(BuildState::Running(_)) => "Вывод · запуск",
@@ -1950,6 +1977,7 @@ fn goto_search_match(workspace: &Workspace, tabs_ui: &mut [EditorTab], found: &S
         tab.buffer
             .select(found.byte_start as i32, found.byte_end as i32);
         let _ = tab.editor.take_focus();
+        tab.refresh_cursor_decorations();
     }
 }
 
@@ -2036,49 +2064,28 @@ fn navigate_to_target(
     highlighter: &BackgroundHighlighter,
     sender: app::Sender<AppMsg>,
 ) -> Result<(), String> {
-    if let Some(raw_path) = target.file {
-        let resolved = resolve_diagnostic_path(workspace, raw_path);
-        if let Some(path) = resolved {
-            let doc_id = open_document_path(
-                workspace,
-                tabs,
-                tabs_ui,
-                style_cfg,
-                highlighter,
-                sender,
-                path,
-            )?;
-            workspace.set_active(doc_id);
-            activate_tab_ui(tabs, tabs_ui, doc_id);
+    if let Some(path) = target.file {
+        // The runner resolves paths relative to the stage that emitted them.
+        if !path.is_absolute() || !path.is_file() {
+            return Err(format!("Не найден файл диагностики «{}»", path.display()));
         }
+        let doc_id = open_document_path(
+            workspace,
+            tabs,
+            tabs_ui,
+            style_cfg,
+            highlighter,
+            sender,
+            path,
+        )?;
+        workspace.set_active(doc_id);
+        activate_tab_ui(tabs, tabs_ui, doc_id);
     }
 
     if let Some(tab) = active_tab_mut(workspace, tabs_ui) {
         tab.goto_line(target.line, target.column);
     }
     Ok(())
-}
-
-fn resolve_diagnostic_path(workspace: &Workspace, path: PathBuf) -> Option<PathBuf> {
-    if path.is_absolute() && path.exists() {
-        return Some(path);
-    }
-    let active_path = workspace.active_doc()?.file_path.as_ref()?;
-    if let Some(parent) = active_path.parent() {
-        let local = parent.join(&path);
-        if local.exists() {
-            return Some(local);
-        }
-    }
-    if let Some(manifest) = find_cargo_manifest(active_path)
-        && let Some(root) = manifest.parent()
-    {
-        let project_path = root.join(&path);
-        if project_path.exists() {
-            return Some(project_path);
-        }
-    }
-    None
 }
 
 fn handle_file_open(
@@ -2257,6 +2264,7 @@ fn remove_tab_by_id(
     if let Some(index) = tabs_ui.iter().position(|tab| tab.doc_id == doc_id) {
         let removed = tabs_ui.remove(index);
         tabs.stack.remove(&removed.container);
+        removed.dispose();
     }
     workspace.close_doc(doc_id);
     tabs.bar.sync_from_workspace(workspace);
@@ -2351,9 +2359,11 @@ fn refresh_workspace_ui(
         .set_label_color(fltk_rgb(r, g, b));
 
     let Some(doc) = workspace.active_doc() else {
+        titlebar.set_document_dirty(false);
         status_row.redraw();
         return;
     };
+    titlebar.set_document_dirty(doc.is_dirty);
     let title = doc.window_title();
     wind.set_label(&title);
 
@@ -2398,7 +2408,7 @@ fn set_sidebar_visible(
     if visible {
         sidebar.root.show();
         splitter.show();
-        center.fixed(&sidebar.root, width.max(155));
+        center.fixed(&sidebar.root, clamp_sidebar_width(width, center.w()));
         center.fixed(splitter, PANEL_SPLITTER_THICKNESS);
     } else {
         center.fixed(&sidebar.root, 0);
@@ -2420,7 +2430,10 @@ fn set_bottom_visible(
         dock.splitter.show();
         panel.root.show();
         work_area.fixed(&dock.splitter, PANEL_SPLITTER_THICKNESS);
-        work_area.fixed(&panel.root, dock.height.get().max(105));
+        work_area.fixed(
+            &panel.root,
+            clamp_bottom_height(dock.height.get(), work_area.h(), panel.min_height()),
+        );
     } else {
         work_area.fixed(&dock.splitter, 0);
         work_area.fixed(&panel.root, 0);
@@ -2506,6 +2519,7 @@ fn read_json_theme_file_dialog() -> Result<Option<(String, PathBuf)>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ideeditor::ui::bottom_panel::BOTTOM_PANEL_SEARCH_MIN_HEIGHT;
 
     #[test]
     fn fresh_or_invalid_layout_starts_with_editor_only() {
@@ -2529,7 +2543,22 @@ mod tests {
         assert_eq!(EditorLayout::load(&path), original);
         assert_eq!(clamp_sidebar_width(900, 720), 400);
         assert_eq!(clamp_sidebar_width(-10, 720), MIN_SIDEBAR_WIDTH);
-        assert_eq!(clamp_bottom_height(900, 700), MAX_BOTTOM_HEIGHT);
-        assert_eq!(clamp_bottom_height(-20, 700), MIN_BOTTOM_HEIGHT);
+        assert_eq!(
+            clamp_bottom_height(900, 700, BOTTOM_PANEL_INFO_MIN_HEIGHT),
+            MAX_BOTTOM_HEIGHT
+        );
+        assert_eq!(
+            clamp_bottom_height(-20, 700, BOTTOM_PANEL_INFO_MIN_HEIGHT),
+            BOTTOM_PANEL_INFO_MIN_HEIGHT
+        );
+        assert_eq!(
+            clamp_bottom_height(
+                BOTTOM_PANEL_INFO_MIN_HEIGHT,
+                700,
+                BOTTOM_PANEL_SEARCH_MIN_HEIGHT
+            ),
+            BOTTOM_PANEL_SEARCH_MIN_HEIGHT,
+        );
+        assert!(clamp_bottom_height(400, 330, BOTTOM_PANEL_INFO_MIN_HEIGHT) < 220);
     }
 }

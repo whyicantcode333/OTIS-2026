@@ -210,6 +210,25 @@ pub fn highlight_rust_to_style_string(text: &str) -> String {
                         i += 1;
                     }
                 }
+                if matches!(bytes.get(i), Some(b'e' | b'E')) {
+                    let mut exponent = i + 1;
+                    if matches!(bytes.get(exponent), Some(b'+' | b'-')) {
+                        exponent += 1;
+                    }
+                    while matches!(bytes.get(exponent), Some(b'_')) {
+                        exponent += 1;
+                    }
+                    if bytes.get(exponent).is_some_and(u8::is_ascii_digit) {
+                        exponent += 1;
+                        while bytes
+                            .get(exponent)
+                            .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'_')
+                        {
+                            exponent += 1;
+                        }
+                        i = exponent;
+                    }
+                }
             }
             // Числовой суффикс типа (например, 10usize или 3.5f64)
             while i < len && is_ident_continue(bytes[i]) {
@@ -269,35 +288,35 @@ fn is_ident_continue(b: u8) -> bool {
 
 /// Проверяет, начинается ли в позиции `byte_idx` корректный символьный литерал Rust (`'x'`, `'\n'`, `'я'`).
 /// Если да — возвращает индекс байта сразу после закрывающей кавычки `'`.
-fn try_scan_char_literal(text: &str, byte_idx: usize) -> Option<usize> {
-    let rest = text.get(byte_idx + 1..)?;
-    let mut chars = rest.char_indices();
-    let (_, first_ch) = chars.next()?;
-
-    if first_ch == '\n' || first_ch == '\r' || first_ch == '\'' {
-        return None;
-    }
-
-    if first_ch == '\\' {
-        // Экранированный символ: '\n', '\'', '\x7f', '\u{1F600}'
-        for (offset, ch) in chars {
-            if ch == '\n' || ch == '\r' || offset > 12 {
-                return None;
+pub(super) fn try_scan_char_literal(text: &str, byte_idx: usize) -> Option<usize> {
+    let rest = text.get(byte_idx..)?.strip_prefix('\'')?;
+    let value_len = match rest.chars().next()? {
+        '\n' | '\r' | '\t' | '\'' => return None,
+        '\\' => match rest.as_bytes().get(1..)? {
+            [b'\'' | b'"' | b'\\' | b'n' | b'r' | b't' | b'0', ..] => 2,
+            [b'x', hi, lo, ..] if hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit() => 4,
+            [b'u', b'{', digits @ ..] => {
+                let mut count = 0;
+                let mut end = 0;
+                for &digit in digits {
+                    match digit {
+                        b'}' if count > 0 => break,
+                        b'_' if count > 0 => {}
+                        digit if digit.is_ascii_hexdigit() && count < 6 => count += 1,
+                        _ => return None,
+                    }
+                    end += 1;
+                }
+                if digits.get(end) != Some(&b'}') {
+                    return None;
+                }
+                4 + end
             }
-            if ch == '\'' {
-                return Some(byte_idx + 1 + offset + 1);
-            }
-        }
-        None
-    } else {
-        // Одиночный Unicode-символ, сразу за которым обязана идти закрывающая кавычка `'`
-        let (next_offset, second_ch) = chars.next()?;
-        if second_ch == '\'' {
-            Some(byte_idx + 1 + next_offset + 1)
-        } else {
-            None
-        }
-    }
+            _ => return None,
+        },
+        value => value.len_utf8(),
+    };
+    (rest.as_bytes().get(value_len) == Some(&b'\'')).then_some(byte_idx + value_len + 2)
 }
 
 #[cfg(test)]
@@ -331,6 +350,24 @@ mod tests {
             styles[cmt_pos..cmt_pos + "/* блок */".len()]
                 .chars()
                 .all(|c| c == 'F')
+        );
+    }
+
+    #[test]
+    fn highlights_signed_decimal_exponents_without_swallowing_operators() {
+        let code = "3.14e-2 1E+5f64 2-1 3..4";
+        assert_eq!(
+            highlight_rust_to_style_string(code),
+            "EEEEEEEAEEEEEEEAEAEAEAAE"
+        );
+    }
+
+    #[test]
+    fn highlights_escaped_apostrophe_and_adjacent_char_literals() {
+        let code = r"'\'','{','\u{1F600}', 'я'";
+        assert_eq!(
+            highlight_rust_to_style_string(code),
+            "DDDDADDDADDDDDDDDDDDAADDDD"
         );
     }
 

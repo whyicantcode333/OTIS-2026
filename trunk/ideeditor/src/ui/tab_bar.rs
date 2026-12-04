@@ -7,7 +7,8 @@ use crate::{
     ui::{editor_tab::AppMsg, theme::fltk_rgb},
 };
 use fltk::{
-    app, draw,
+    app::{self, MouseButton},
+    draw,
     enums::{Align, Cursor, Event, Font},
     prelude::*,
     widget::Widget,
@@ -15,6 +16,7 @@ use fltk::{
 use std::{cell::RefCell, rc::Rc};
 
 pub const IDE_TAB_BAR_HEIGHT: i32 = 34;
+const PLUS_RESERVED_WIDTH: i32 = 34;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabBarItem {
@@ -49,9 +51,8 @@ struct TabBarState {
     hover: HoverTarget,
     pressed: HoverTarget,
     cfg: EditorStyleConfig,
-    cached_geoms: Vec<TabGeometry>,
-    cached_total_w: i32,
-    cached_plus_rect: (i32, i32, i32, i32),
+    tab_widths: Vec<i32>,
+    total_w: i32,
 }
 
 /// Современная полоса вкладок уровня VS Code / Zed с бейджем языка, индикатором
@@ -71,13 +72,18 @@ impl IdeTabBar {
             hover: HoverTarget::None,
             pressed: HoverTarget::None,
             cfg: cfg.clone(),
-            cached_geoms: Vec::new(),
-            cached_total_w: 0,
-            cached_plus_rect: (0, 0, 0, 0),
+            tab_widths: Vec::new(),
+            total_w: 0,
         }));
 
         let mut widget = Widget::default();
         widget.clear_visible_focus();
+        {
+            let st = Rc::clone(&state);
+            widget.resize_callback(move |_, _, _, width, _| {
+                st.borrow_mut().clamp_scroll(width);
+            });
+        }
 
         {
             let st = Rc::clone(&state);
@@ -148,13 +154,13 @@ impl IdeTabBar {
                         hit_test_tab_bar(w.x(), w.y(), w.w(), w.h(), &s, mx, my)
                     };
                     // Средняя кнопка мыши (колёсико) закрывает любую вкладку как в VS Code и браузерах
-                    if app::event_button() == 2 {
+                    if app::event_mouse_button() == MouseButton::Middle {
                         if let HoverTarget::Tab(doc_id) | HoverTarget::TabClose(doc_id) = hit {
                             sender.send(AppMsg::CloseTab(doc_id));
                         }
                         return true;
                     }
-                    if app::event_button() != 1 {
+                    if app::event_mouse_button() != MouseButton::Left {
                         return false;
                     }
                     {
@@ -190,6 +196,7 @@ impl IdeTabBar {
                     }
                     true
                 }
+                Event::Released if app::event_mouse_button() != MouseButton::Left => false,
                 Event::Released => {
                     let hit = {
                         let s = st.borrow();
@@ -227,10 +234,7 @@ impl IdeTabBar {
                         return false;
                     }
                     let mut s = st.borrow_mut();
-                    let (_, total_w, plus_reserved) =
-                        compute_tab_geometries(w.x(), w.y(), w.w(), w.h(), &s);
-                    let avail = (w.w() - plus_reserved - 8).max(40);
-                    let max_scroll = (total_w - avail).max(0);
+                    let max_scroll = s.max_scroll(w.w());
                     let delta = match app::event_dy() {
                         app::MouseWheel::Up => -48,
                         app::MouseWheel::Down => 48,
@@ -243,6 +247,7 @@ impl IdeTabBar {
                     let next = (s.scroll_x + delta).clamp(0, max_scroll);
                     if next != s.scroll_x {
                         s.scroll_x = next;
+                        s.hover = hit_test_tab_bar(w.x(), w.y(), w.w(), w.h(), &s, mx, my);
                         drop(s);
                         w.redraw();
                     }
@@ -276,31 +281,19 @@ impl IdeTabBar {
         if s.items == new_items && !active_changed {
             return;
         }
-        s.items = new_items;
+        if s.items != new_items {
+            s.tab_widths = measure_tab_widths(&new_items);
+            s.total_w = s.tab_widths.iter().map(|width| width + 2).sum();
+            s.items = new_items;
+            s.hover = HoverTarget::None;
+        }
         s.active_id = new_active;
+        let width = self.widget.w();
+        s.clamp_scroll(width);
 
-        // Автопрокрутка полосы вкладок так, чтобы активная вкладка всегда была видна целиком
-        if active_changed && let Some(act_id) = new_active {
-            let w_width = self.widget.w();
-            if w_width > 60 {
-                s.scroll_x = 0;
-                let (geoms, total_w, plus_reserved) = compute_tab_geometries(
-                    self.widget.x(),
-                    self.widget.y(),
-                    w_width,
-                    self.widget.h(),
-                    &s,
-                );
-                let avail = (w_width - plus_reserved - 8).max(40);
-                let max_scroll = (total_w - avail).max(0);
-                if let Some(g) = geoms.iter().find(|g| g.doc_id == act_id) {
-                    let rel_left = g.x - (self.widget.x() + 4);
-                    let rel_right = rel_left + g.w;
-                    if rel_right > avail {
-                        s.scroll_x = (rel_right - avail + 12).clamp(0, max_scroll);
-                    }
-                }
-            }
+        // Сохраняем ручную прокрутку, если новая активная вкладка уже видна.
+        if active_changed && width > PLUS_RESERVED_WIDTH + 8 {
+            s.reveal_active(width);
         }
         drop(s);
         self.widget.redraw();
@@ -312,45 +305,80 @@ impl IdeTabBar {
     }
 }
 
-fn compute_tab_geometries(
-    bar_x: i32,
-    bar_y: i32,
-    _bar_w: i32,
-    bar_h: i32,
-    state: &TabBarState,
-) -> (Vec<TabGeometry>, i32, i32) {
-    draw::set_font(Font::Helvetica, 12);
-    let mut geoms = Vec::with_capacity(state.items.len());
-    let mut cursor_x = 0i32;
-
-    for item in &state.items {
-        let (tw, _) = draw::measure(&item.title, false);
-        let badge_w = match item.language {
-            SourceLanguage::Cpp => 28,
-            SourceLanguage::Rust | SourceLanguage::Python => 24,
-            SourceLanguage::C => 18,
-            SourceLanguage::PlainText => 12,
-        };
-        let dirty_extra = if item.is_dirty { 10 } else { 0 };
-        let tab_w = (12 + badge_w + 6 + tw + dirty_extra + 28).clamp(108, 224);
-        let x = bar_x + 4 + cursor_x - state.scroll_x;
-        let close_size = 18;
-        let close_x = x + tab_w - close_size - 6;
-        let close_y = bar_y + (bar_h - close_size) / 2;
-
-        geoms.push(TabGeometry {
-            doc_id: item.doc_id,
-            x,
-            w: tab_w,
-            close_x,
-            close_y,
-            close_size,
-        });
-        cursor_x += tab_w + 2;
+impl TabBarState {
+    fn max_scroll(&self, width: i32) -> i32 {
+        (self.total_w - tab_viewport_width(width)).max(0)
     }
 
-    let plus_reserved = 34;
-    (geoms, cursor_x, plus_reserved)
+    fn clamp_scroll(&mut self, width: i32) {
+        self.scroll_x = self.scroll_x.clamp(0, self.max_scroll(width));
+    }
+
+    fn reveal_active(&mut self, width: i32) {
+        let avail = tab_viewport_width(width);
+        let mut left = 0;
+        for (item, &tab_w) in self.items.iter().zip(&self.tab_widths) {
+            if Some(item.doc_id) == self.active_id {
+                let right = left + tab_w;
+                if left < self.scroll_x || tab_w > avail {
+                    self.scroll_x = left;
+                } else if right > self.scroll_x + avail {
+                    self.scroll_x = (right - avail + 12).min(left);
+                }
+                break;
+            }
+            left += tab_w + 2;
+        }
+        self.clamp_scroll(width);
+    }
+}
+
+fn tab_viewport_width(width: i32) -> i32 {
+    (width - PLUS_RESERVED_WIDTH - 8).max(0)
+}
+
+fn measure_tab_widths(items: &[TabBarItem]) -> Vec<i32> {
+    draw::set_font(Font::Helvetica, 12);
+    items
+        .iter()
+        .map(|item| {
+            let (tw, _) = draw::measure(&item.title, false);
+            let badge_w = match item.language {
+                SourceLanguage::Cpp => 28,
+                SourceLanguage::Rust | SourceLanguage::Python => 24,
+                SourceLanguage::C => 18,
+                SourceLanguage::PlainText => 12,
+            };
+            let dirty_extra = if item.is_dirty { 10 } else { 0 };
+            (12 + badge_w + 6 + tw + dirty_extra + 28).clamp(108, 224)
+        })
+        .collect()
+}
+
+fn tab_geometries(
+    bar_x: i32,
+    bar_y: i32,
+    bar_h: i32,
+    state: &TabBarState,
+) -> impl Iterator<Item = TabGeometry> + '_ {
+    let first_x = bar_x + 4 - state.scroll_x;
+    state
+        .items
+        .iter()
+        .zip(&state.tab_widths)
+        .scan(first_x, move |cursor_x, (item, &w)| {
+            let x = *cursor_x;
+            *cursor_x += w + 2;
+            let close_size = 18;
+            Some(TabGeometry {
+                doc_id: item.doc_id,
+                x,
+                w,
+                close_x: x + w - close_size - 6,
+                close_y: bar_y + (bar_h - close_size) / 2,
+                close_size,
+            })
+        })
 }
 
 fn plus_button_rect(
@@ -381,28 +409,18 @@ fn hit_test_tab_bar(
     if mx < bar_x || mx >= bar_x + bar_w || my < bar_y || my >= bar_y + bar_h {
         return HoverTarget::None;
     }
-    let plus_reserved = 34;
-    let (geoms_owned, plus_rect) =
-        if state.cached_geoms.len() == state.items.len() && state.cached_plus_rect.2 > 0 {
-            (None, state.cached_plus_rect)
-        } else {
-            let (g, total_w, _) = compute_tab_geometries(bar_x, bar_y, bar_w, bar_h, state);
-            let pr = plus_button_rect(bar_x, bar_y, bar_w, bar_h, total_w, state.scroll_x);
-            (Some(g), pr)
-        };
-    let geoms = geoms_owned.as_deref().unwrap_or(&state.cached_geoms);
-
-    let (px, py, pw, ph) = plus_rect;
+    let (px, py, pw, ph) =
+        plus_button_rect(bar_x, bar_y, bar_w, bar_h, state.total_w, state.scroll_x);
     if mx >= px && mx < px + pw && my >= py && my < py + ph {
         return HoverTarget::NewTab;
     }
 
-    let tabs_clip_right = bar_x + bar_w - plus_reserved;
+    let tabs_clip_right = bar_x + (bar_w - PLUS_RESERVED_WIDTH).max(1);
     if mx >= tabs_clip_right {
         return HoverTarget::None;
     }
 
-    for g in geoms {
+    for g in tab_geometries(bar_x, bar_y, bar_h, state) {
         if mx >= g.x && mx < g.x + g.w && my >= bar_y + 2 && my < bar_y + bar_h {
             // Расширяем зону попадания по крестику на 2px вокруг иконки для комфортного клика мышью
             if mx >= g.close_x - 2
@@ -453,15 +471,13 @@ fn draw_tab_bar(bar_x: i32, bar_y: i32, bar_w: i32, bar_h: i32, state: &mut TabB
     draw::set_draw_color(fltk_rgb(border.0, border.1, border.2));
     draw::draw_xyline(bar_x, bar_y + bar_h - 1, bar_x + bar_w - 1);
 
-    let (geoms, total_w, plus_reserved) = compute_tab_geometries(bar_x, bar_y, bar_w, bar_h, state);
-    state.cached_geoms = geoms.clone();
-    state.cached_total_w = total_w;
-    state.cached_plus_rect = plus_button_rect(bar_x, bar_y, bar_w, bar_h, total_w, state.scroll_x);
-    let tabs_clip_w = (bar_w - plus_reserved).max(1);
+    state.clamp_scroll(bar_w);
+    let tabs_clip_w = (bar_w - PLUS_RESERVED_WIDTH).max(1);
 
     // 2. Вкладки в области прокрутки
     draw::push_clip(bar_x, bar_y, tabs_clip_w, bar_h);
-    for (item, g) in state.items.iter().zip(geoms.iter()) {
+    let geoms = tab_geometries(bar_x, bar_y, bar_h, state);
+    for (item, g) in state.items.iter().zip(geoms) {
         if g.x + g.w < bar_x || g.x > bar_x + tabs_clip_w {
             continue;
         }
@@ -590,7 +606,8 @@ fn draw_tab_bar(bar_x: i32, bar_y: i32, bar_w: i32, bar_h: i32, state: &mut TabB
     draw::pop_clip();
 
     // 3. Кнопка `+` (новая вкладка) справа от открытых вкладок
-    let (px, py, pw, ph) = plus_button_rect(bar_x, bar_y, bar_w, bar_h, total_w, state.scroll_x);
+    let (px, py, pw, ph) =
+        plus_button_rect(bar_x, bar_y, bar_w, bar_h, state.total_w, state.scroll_x);
     if state.hover == HoverTarget::NewTab {
         let hover_bg = blend_rgb(strip_bg, chrome.surface_bg, 4, 5);
         draw::set_draw_color(fltk_rgb(hover_bg.0, hover_bg.1, hover_bg.2));
@@ -608,4 +625,45 @@ fn draw_tab_bar(bar_x: i32, bar_y: i32, bar_w: i32, bar_h: i32, state: &mut TabB
     draw::draw_line(pcx - 5, pcy, pcx + 5, pcy);
     draw::draw_line(pcx, pcy - 5, pcx, pcy + 5);
     draw::set_line_style(draw::LineStyle::Solid, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamped_offset_keeps_hit_testing_in_sync_after_resize_and_removal() {
+        let mut state = TabBarState {
+            items: (0..3)
+                .map(|doc_id| TabBarItem {
+                    doc_id,
+                    title: String::new(),
+                    is_dirty: false,
+                    language: SourceLanguage::PlainText,
+                })
+                .collect(),
+            active_id: Some(2),
+            scroll_x: 0,
+            hover: HoverTarget::None,
+            pressed: HoverTarget::None,
+            cfg: EditorStyleConfig::default(),
+            tab_widths: vec![108; 3],
+            total_w: 330,
+        };
+
+        state.reveal_active(200);
+        assert_eq!(state.scroll_x, 172);
+        assert_eq!(hit_test_tab_bar(0, 0, 200, 34, 58, 17), HoverTarget::Tab(2));
+
+        state.clamp_scroll(300);
+        assert_eq!(state.scroll_x, 72);
+        assert_eq!(hit_test_tab_bar(0, 0, 300, 34, 58, 17), HoverTarget::Tab(1));
+
+        state.items.pop();
+        state.tab_widths.pop();
+        state.total_w -= 110;
+        state.clamp_scroll(300);
+        assert_eq!(state.scroll_x, 0);
+        assert_eq!(hit_test_tab_bar(0, 0, 300, 34, 58, 17), HoverTarget::Tab(0));
+    }
 }

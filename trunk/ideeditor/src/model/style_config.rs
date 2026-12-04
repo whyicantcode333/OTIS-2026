@@ -1267,6 +1267,9 @@ fn derive_gutter_from_bg_fg(bg: (u8, u8, u8), fg: (u8, u8, u8)) -> ((u8, u8, u8)
 
 fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
     let hex = raw.trim().trim_start_matches('#');
+    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
     match hex.len() {
         6 | 8 => {
             let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -1603,6 +1606,15 @@ mod tests {
         assert_eq!(parsed.matching_preset(), Some(ThemePreset::RosePine));
         assert!(parsed.highlight_active_line);
         assert!(parsed.highlight_matching_brackets);
+    }
+
+    #[test]
+    fn rejects_malformed_hex_colors_without_panicking() {
+        for raw in ["#aéabc", "#€", "#+12345", "#aabbccxx"] {
+            assert_eq!(parse_hex_rgb(raw), None, "{raw}");
+        }
+        assert_eq!(parse_hex_rgb("#AbC"), Some((0xaa, 0xbb, 0xcc)));
+        assert_eq!(parse_hex_rgb("#AbCdEf12"), Some((0xab, 0xcd, 0xef)));
     }
 
     #[test]

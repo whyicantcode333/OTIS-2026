@@ -1,3 +1,5 @@
+use super::lexer::try_scan_char_literal;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StringMode {
     Quoted,
@@ -138,7 +140,7 @@ fn scan_line_for_braces(line: &str, state: &mut LexState, depth: &mut usize) {
             continue;
         }
         if bytes[i] == b'\''
-            && let Some(end) = scan_char_literal(line, i)
+            && let Some(end) = try_scan_char_literal(line, i)
         {
             i = end;
             continue;
@@ -175,33 +177,9 @@ fn raw_string_closes(bytes: &[u8], quote_pos: usize, hashes: usize) -> bool {
     (0..hashes).all(|offset| bytes.get(quote_pos + 1 + offset) == Some(&b'#'))
 }
 
-fn scan_char_literal(text: &str, byte_idx: usize) -> Option<usize> {
-    let rest = text.get(byte_idx + 1..)?;
-    let mut chars = rest.char_indices();
-    let (_, first) = chars.next()?;
-
-    if first == '\n' || first == '\r' || first == '\'' {
-        return None;
-    }
-
-    if first == '\\' {
-        for (offset, ch) in chars {
-            if ch == '\n' || ch == '\r' || offset > 16 {
-                return None;
-            }
-            if ch == '\'' {
-                return Some(byte_idx + 1 + offset + 1);
-            }
-        }
-        None
-    } else {
-        let (offset, next) = chars.next()?;
-        (next == '\'').then_some(byte_idx + 1 + offset + 1)
-    }
-}
-
 /// Бережно нормализует код Python (отступы несут синтаксический смысл):
-/// заменяет ведущие табуляции на 4 пробела, схлопывает лишние пустые строки по PEP 8,
+/// разворачивает ведущие табуляции до следующей колонки, кратной восьми,
+/// схлопывает лишние пустые строки по PEP 8,
 /// очищает хвостовые пробелы вне многострочных литералов `"""..."""` / `'''...'''`
 /// и полностью сохраняет содержимое многострочных строк нетронутым.
 pub fn format_python_code(input: &str) -> String {
@@ -253,7 +231,8 @@ pub fn format_python_code(input: &str) -> String {
                     body_idx = idx + 1;
                 }
                 '\t' => {
-                    normalized.push_str("    ");
+                    let width = 8 - normalized.len() % 8;
+                    normalized.extend(std::iter::repeat_n(' ', width));
                     body_idx = idx + 1;
                 }
                 _ => break,
@@ -332,6 +311,14 @@ mod tests {
     }
 
     #[test]
+    fn escaped_apostrophe_does_not_expose_brace_inside_next_char_literal() {
+        let literals = r"let chars = ['\'','{'];";
+        let input = format!("fn f() {{\n{literals}\nwork();\n}}\n");
+        let expected = format!("fn f() {{\n    {literals}\n    work();\n}}\n");
+        assert_eq!(format_rust_code(&input), expected);
+    }
+
+    #[test]
     fn preserves_internal_multiline_comment_indentation() {
         let source = "fn f() {\n/* comment\n  * aligned text {\n  */\nlet n = 1;\n}\n";
         let expected = "fn f() {\n    /* comment\n  * aligned text {\n  */\n    let n = 1;\n}\n";
@@ -349,7 +336,7 @@ mod tests {
     #[test]
     fn python_preserves_tabs_inside_a_backslash_continued_string() {
         let input = "if True:  \n\tvalue = \"left\\\n\tright\"  \n\tprint(value)  \n";
-        let expected = "if True:\n    value = \"left\\\n\tright\"\n    print(value)\n";
+        let expected = "if True:\n        value = \"left\\\n\tright\"\n        print(value)\n";
         assert_eq!(format_python_code(input), expected);
     }
 
@@ -375,11 +362,20 @@ mod tests {
     }
 
     #[test]
+    fn python_tabs_reach_the_next_eight_column_stop() {
+        let input = "if True:\n\t if True:\n\t \tpass\n\t pass\n";
+        let expected = "if True:\n         if True:\n                pass\n         pass\n";
+        assert_eq!(format_python_code(input), expected);
+    }
+
+    #[test]
     fn formats_python_tabs_trailing_spaces_and_preserves_docstrings() {
         let source = "class Solver:   \n\tdef run(self):  \n\t\t\"\"\"Doc\n\tkeep_raw_tab\n\t\t\"\"\"   \n\t\treturn 42   \n\n\n\ndef helper():\n\tpass  \n";
         let formatted = format_python_code(source);
-        assert!(formatted.starts_with("class Solver:\n    def run(self):\n"));
+        assert!(formatted.starts_with("class Solver:\n        def run(self):\n"));
         assert!(formatted.contains("\tkeep_raw_tab\n"));
-        assert!(formatted.contains("        return 42\n\n\ndef helper():\n    pass\n"));
+        assert!(
+            formatted.contains("\n                return 42\n\n\ndef helper():\n        pass\n")
+        );
     }
 }

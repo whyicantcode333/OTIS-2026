@@ -930,6 +930,7 @@ fn compile_search_regex(query: &SearchQuery) -> Result<Regex, String> {
     RegexBuilder::new(&pattern)
         .case_insensitive(!query.case_sensitive)
         .multi_line(true)
+        .crlf(true)
         .build()
         .map_err(|err| format!("Некорректное регулярное выражение: {}", err))
 }
@@ -998,6 +999,27 @@ mod ui;
         let (result, count) = replace_all("x=10 y=20", &query, "$1: $2").unwrap();
         assert_eq!(result, "x: 10 y: 20");
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn regex_anchors_and_dot_leave_crlf_untouched() {
+        let text = "first\r\né second\r\nthird\n";
+        let query = SearchQuery {
+            pattern: r"^(é.*)$".into(),
+            use_regex: true,
+            case_sensitive: true,
+        };
+        let matches = find_all_matches(text, &query).unwrap();
+        let [found] = matches.as_slice() else {
+            panic!("expected one match: {matches:?}");
+        };
+        assert_eq!((found.line, found.col), (2, 1));
+        assert_eq!(&text[found.byte_start..found.byte_end], "é second");
+        let (result, count) = replace_all(text, &query, "[$1]").unwrap();
+        assert_eq!(
+            (result.as_str(), count),
+            ("first\r\n[é second]\r\nthird\n", 1)
+        );
     }
 
     #[test]

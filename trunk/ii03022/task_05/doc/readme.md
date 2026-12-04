@@ -59,8 +59,8 @@
 ```text
 ideeditor/
 ├── Cargo.toml                  # Зависимости пакета: fltk (fltk-bundled), serde, serde_json
-├── run_editor_base.bat         # Скрипт запуска базовой версии (Стадия 1)
-├── run_editor_highlighter.bat  # Скрипт сборки и запуска версии с подсветкой (Стадия 2)
+├── run_editor_base.bat         # Отладочный запуск для демонстрации функций ЛР №4
+├── run_editor_highlighter.bat  # Отладочный запуск для демонстрации функций ЛР №5
 └── src/
     ├── lib.rs                  # Корневой библиотечный модуль
     ├── main.rs                 # Контроллер событий AppMsg, связка GUI и фонового лексера

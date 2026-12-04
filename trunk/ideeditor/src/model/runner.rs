@@ -1,16 +1,24 @@
 use regex::Regex;
 use std::{
     fs,
-    io::Read,
+    io::{self, Read},
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
-    sync::mpsc::{self, Receiver, Sender},
-    thread::{self, JoinHandle},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
+    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(60);
 const RUN_TIMEOUT: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const CLEANUP_TIMEOUT: Duration = Duration::from_millis(200);
+const CAPTURE_LIMIT: usize = 1024 * 1024;
+const TRUNCATED: &str = "\n[Вывод усечён]\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticSeverity {
@@ -57,7 +65,8 @@ pub struct RunResponse {
 pub struct BackgroundRunner {
     request_tx: Option<Sender<RunRequest>>,
     response_rx: Receiver<RunResponse>,
-    worker: Option<JoinHandle<()>>,
+    stopped: Receiver<()>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl BackgroundRunner {
@@ -67,26 +76,36 @@ impl BackgroundRunner {
     {
         let (request_tx, request_rx) = mpsc::channel::<RunRequest>();
         let (response_tx, response_rx) = mpsc::channel::<RunResponse>();
-        let worker = thread::Builder::new()
+        let (stopped_tx, stopped) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        thread::Builder::new()
             .name("ideeditor-compiler-worker".to_string())
             .spawn(move || {
                 while let Ok(request) = request_rx.recv() {
+                    if worker_cancelled.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let response = RunResponse {
                         doc_id: request.doc_id,
-                        result: run_source_file(&request.file_path),
+                        result: run_source_file_with_cancel(&request.file_path, &worker_cancelled),
                     };
-                    if response_tx.send(response).is_err() {
+                    if worker_cancelled.load(Ordering::Relaxed)
+                        || response_tx.send(response).is_err()
+                    {
                         break;
                     }
                     on_ready();
                 }
+                let _ = stopped_tx.send(());
             })
             .expect("Не удалось запустить фоновый поток компилятора");
 
         Self {
             request_tx: Some(request_tx),
             response_rx,
-            worker: Some(worker),
+            stopped,
+            cancelled,
         }
     }
 
@@ -105,10 +124,13 @@ impl BackgroundRunner {
 
 impl Drop for BackgroundRunner {
     fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
         self.request_tx.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        // Give the worker a chance to kill descendants before the IDE exits,
+        // without blocking shutdown on a stuck OS call or UI callback.
+        let _ = self
+            .stopped
+            .recv_timeout(CLEANUP_TIMEOUT + 2 * POLL_INTERVAL);
     }
 }
 
@@ -128,6 +150,10 @@ pub fn is_supported_source(path: &Path) -> bool {
 /// Синхронное ядро запуска. Вызывается фоновым worker-потоком и отдельно
 /// тестируется без какой-либо зависимости от FLTK.
 pub fn run_source_file(path: &Path) -> Result<RunOutput, String> {
+    run_source_file_with_cancel(path, &AtomicBool::new(false))
+}
+
+fn run_source_file_with_cancel(path: &Path, cancelled: &AtomicBool) -> Result<RunOutput, String> {
     let absolute = std::path::absolute(path)
         .map_err(|err| format!("Не удалось определить путь к «{}»: {}", path.display(), err))?;
     let path = absolute.as_path();
@@ -143,7 +169,7 @@ pub fn run_source_file(path: &Path) -> Result<RunOutput, String> {
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case("Cargo.toml"))
     {
-        return run_cargo_project(path);
+        return run_cargo_project(path, cancelled);
     }
 
     let extension = path
@@ -155,16 +181,20 @@ pub fn run_source_file(path: &Path) -> Result<RunOutput, String> {
     match extension.as_str() {
         "rs" => {
             if let Some(manifest) = find_cargo_manifest(path) {
-                run_cargo_project(&manifest)
+                run_cargo_project(&manifest, cancelled)
             } else {
-                run_compiled_source(path, "rustc", &["--edition=2024"], &[])
+                run_compiled_source(path, "rustc", &["--edition=2024"], &[], cancelled)
             }
         }
-        "cpp" | "cc" | "cxx" => {
-            run_compiled_source(path, "g++", &["-std=c++17"], &["-Wall", "-Wextra"])
-        }
-        "c" => run_compiled_source(path, "gcc", &["-std=c17"], &["-Wall", "-Wextra"]),
-        "py" | "pyw" => run_python(path),
+        "cpp" | "cc" | "cxx" => run_compiled_source(
+            path,
+            "g++",
+            &["-std=c++17"],
+            &["-Wall", "-Wextra"],
+            cancelled,
+        ),
+        "c" => run_compiled_source(path, "gcc", &["-std=c17"], &["-Wall", "-Wextra"], cancelled),
+        "py" | "pyw" => run_python(path, cancelled),
         _ => Err(format!(
             "Формат .{} не поддерживается встроенным запуском",
             extension
@@ -183,48 +213,70 @@ pub fn find_cargo_manifest(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn run_cargo_project(manifest: &Path) -> Result<RunOutput, String> {
+fn run_cargo_project(manifest: &Path, cancelled: &AtomicBool) -> Result<RunOutput, String> {
     let project_dir = manifest
         .parent()
         .ok_or_else(|| "У Cargo.toml отсутствует родительский каталог".to_string())?;
-    let is_editor_itself = cargo_package_name(manifest).as_deref() == Some("ideeditor");
+    // Cargo invokes rustc from the workspace root, even for a member manifest.
+    let mut locate = Command::new("cargo");
+    locate
+        .args(["locate-project", "--workspace", "--message-format", "plain"])
+        .current_dir(project_dir);
+    let located = capture_command(locate, RUN_TIMEOUT, cancelled)?;
+    let workspace_manifest = Path::new(located.stdout.trim());
+    let diagnostic_dir = if located.succeeded() && workspace_manifest.is_absolute() {
+        workspace_manifest.parent().unwrap_or(project_dir)
+    } else {
+        project_dir
+    };
 
     let mut check = Command::new("cargo");
     check
-        .arg("check")
-        .arg("--color")
-        .arg("never")
+        .args(["check", "--color", "never"])
         .current_dir(project_dir);
-    let check_result = capture_command(check, COMPILE_TIMEOUT)?;
-    if !check_result.status.success() || check_result.timed_out || is_editor_itself {
+    let mut check_result = capture_command(check, COMPILE_TIMEOUT, cancelled)?;
+    check_result.diagnostic_dir = diagnostic_dir.to_path_buf();
+    if !check_result.succeeded() || cargo_package_name(manifest).as_deref() == Some("ideeditor") {
         return Ok(combine_stages(vec![("Проверка Cargo", check_result)]));
     }
 
-    let mut run = Command::new("cargo");
-    run.arg("run")
-        .arg("--quiet")
-        .arg("--color")
-        .arg("never")
-        .current_dir(project_dir);
-    let run_result = capture_command(run, RUN_TIMEOUT)?;
+    // Keep Cargo in control of target selection, configured runners, and the
+    // library search environment. Its build-finished message starts the run budget.
+    let mut cargo = Command::new("cargo");
+    cargo.current_dir(project_dir).args([
+        "run",
+        "--quiet",
+        "--color",
+        "never",
+        "--message-format=json-render-diagnostics",
+    ]);
+    let mut result = capture_command_with_mode(
+        cargo,
+        COMPILE_TIMEOUT,
+        cancelled,
+        Some(CargoBuildOutput::default()),
+    )?;
+    result.diagnostic_dir = diagnostic_dir.to_path_buf();
     Ok(combine_stages(vec![
         ("Проверка Cargo", check_result),
-        ("Запуск Cargo", run_result),
+        ("Сборка и запуск Cargo", result),
     ]))
 }
 
 fn cargo_package_name(manifest: &Path) -> Option<String> {
-    let raw = fs::read_to_string(manifest).ok()?;
+    let mut raw = String::new();
+    fs::File::open(manifest)
+        .ok()?
+        .take(CAPTURE_LIMIT as u64)
+        .read_to_string(&mut raw)
+        .ok()?;
     let mut in_package = false;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_package = trimmed == "[package]";
-            continue;
-        }
-        if in_package
-            && let Some(value) = trimmed.strip_prefix("name")
-            && let Some(value) = value.trim_start().strip_prefix('=')
+    for line in raw.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+        } else if in_package
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "name"
         {
             return Some(value.trim().trim_matches('"').to_string());
         }
@@ -232,11 +284,61 @@ fn cargo_package_name(manifest: &Path) -> Option<String> {
     None
 }
 
+#[derive(Default)]
+struct CargoBuildOutput {
+    line: Vec<u8>,
+    skip_line: bool,
+    runtime_started: Option<Instant>,
+}
+
+impl CargoBuildOutput {
+    fn push(&mut self, bytes: &[u8], output: &mut CaptureBuffer) {
+        let mut remaining = bytes;
+        while !remaining.is_empty() {
+            if self.runtime_started.is_some() {
+                output.push(remaining);
+                return;
+            }
+            let end = remaining.iter().position(|byte| *byte == b'\n');
+            let count = end.map_or(remaining.len(), |index| index + 1);
+            let (part, rest) = remaining.split_at(count);
+            remaining = rest;
+            if self.line.len() + part.len() > CAPTURE_LIMIT {
+                self.skip_line = true;
+            }
+            if !self.skip_line {
+                self.line.extend_from_slice(part);
+            }
+            if end.is_some() {
+                if !self.line.starts_with(b"{") {
+                    self.flush_plain_output(output);
+                } else if !self.skip_line
+                    && let Ok(event) = serde_json::from_slice::<serde_json::Value>(&self.line)
+                    && event["reason"].as_str() == Some("build-finished")
+                    && event["success"].as_bool() == Some(true)
+                {
+                    self.runtime_started = Some(Instant::now());
+                }
+                self.line.clear();
+                self.skip_line = false;
+            }
+        }
+    }
+
+    fn flush_plain_output(&self, output: &mut CaptureBuffer) {
+        if !self.line.starts_with(b"{") {
+            output.push(&self.line);
+            output.truncated |= self.skip_line;
+        }
+    }
+}
+
 fn run_compiled_source(
     source: &Path,
     compiler: &str,
     leading_args: &[&str],
     warning_args: &[&str],
+    cancelled: &AtomicBool,
 ) -> Result<RunOutput, String> {
     let executable = temporary_executable_path(source);
     let mut compile = Command::new(compiler);
@@ -246,17 +348,18 @@ fn run_compiled_source(
     }
     compile.arg("-o").arg(&executable);
 
-    let compile_result = capture_command(compile, COMPILE_TIMEOUT)?;
-    if !compile_result.status.success() || compile_result.timed_out {
+    let compile_result = capture_command(compile, COMPILE_TIMEOUT, cancelled);
+    if !compile_result.as_ref().is_ok_and(ProcessCapture::succeeded) {
         let _ = fs::remove_file(&executable);
-        return Ok(combine_stages(vec![("Компиляция", compile_result)]));
+        return compile_result.map(|result| combine_stages(vec![("Компиляция", result)]));
     }
+    let compile_result = compile_result?;
 
     let mut run = Command::new(&executable);
     if let Some(source_dir) = source.parent() {
         run.current_dir(source_dir);
     }
-    let run_result = capture_command(run, RUN_TIMEOUT);
+    let run_result = capture_command(run, RUN_TIMEOUT, cancelled);
     let _ = fs::remove_file(&executable);
     let run_result = run_result?;
     Ok(combine_stages(vec![
@@ -265,7 +368,7 @@ fn run_compiled_source(
     ]))
 }
 
-fn run_python(path: &Path) -> Result<RunOutput, String> {
+fn run_python(path: &Path, cancelled: &AtomicBool) -> Result<RunOutput, String> {
     #[cfg(target_os = "windows")]
     let candidates: &[(&str, &[&str])] = &[("py", &["-3"]), ("python", &[])];
     #[cfg(not(target_os = "windows"))]
@@ -284,7 +387,7 @@ fn run_python(path: &Path) -> Result<RunOutput, String> {
         if let Some(source_dir) = path.parent() {
             command.current_dir(source_dir);
         }
-        match capture_command(command, RUN_TIMEOUT) {
+        match capture_command(command, RUN_TIMEOUT, cancelled) {
             Ok(result) => return Ok(combine_stages(vec![("Запуск Python", result)])),
             Err(err) => last_error = Some(err),
         }
@@ -311,14 +414,63 @@ fn temporary_executable_path(source: &Path) -> PathBuf {
 
 struct ProcessCapture {
     command: String,
+    diagnostic_dir: PathBuf,
     stdout: String,
     stderr: String,
-    status: ExitStatus,
+    status: Option<ExitStatus>,
     timed_out: bool,
     duration_ms: u128,
 }
 
-fn capture_command(mut command: Command, timeout: Duration) -> Result<ProcessCapture, String> {
+impl ProcessCapture {
+    fn succeeded(&self) -> bool {
+        !self.timed_out && self.status.is_some_and(|status| status.success())
+    }
+}
+
+#[derive(Default)]
+struct CaptureBuffer {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl CaptureBuffer {
+    fn push(&mut self, bytes: &[u8]) {
+        let keep = bytes.len().min(CAPTURE_LIMIT - self.bytes.len());
+        self.bytes.extend_from_slice(&bytes[..keep]);
+        self.truncated |= keep != bytes.len();
+    }
+
+    fn into_string(self) -> String {
+        let mut text = String::from_utf8_lossy(&self.bytes).into_owned();
+        if self.truncated {
+            text.push_str(TRUNCATED);
+        }
+        text
+    }
+}
+
+fn capture_command(
+    command: Command,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<ProcessCapture, String> {
+    capture_command_with_mode(command, timeout, cancelled, None)
+}
+
+fn capture_command_with_mode(
+    mut command: Command,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+    mut cargo_output: Option<CargoBuildOutput>,
+) -> Result<ProcessCapture, String> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("Запуск отменён".to_string());
+    }
+    let diagnostic_dir =
+        std::path::absolute(command.get_current_dir().unwrap_or(Path::new(".")))
+            .map_err(|err| format!("Не удалось определить рабочий каталог команды: {}", err))?;
+    command.current_dir(&diagnostic_dir);
     let command_text = format!("{:?}", command);
     command
         .stdin(Stdio::null())
@@ -326,64 +478,249 @@ fn capture_command(mut command: Command, timeout: Duration) -> Result<ProcessCap
         .stderr(Stdio::piped());
 
     let started = Instant::now();
+    let mut tree = ProcessTree::prepare(&mut command);
     let mut child = command
         .spawn()
         .map_err(|err| format!("Не удалось запустить {}: {}", command_text, err))?;
+    tree.attach(&child);
 
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Не удалось перехватить stdout процесса".to_string())?;
-    let mut stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "Не удалось перехватить stderr процесса".to_string())?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let mut stdout_capture = CaptureBuffer::default();
+    let mut stderr_capture = CaptureBuffer::default();
+    let mut drain = |cargo_output: &mut Option<CargoBuildOutput>| {
+        let out_ready = pump_pipe(&mut stdout, |bytes| match cargo_output {
+            Some(cargo) => cargo.push(bytes, &mut stdout_capture),
+            None => stdout_capture.push(bytes),
+        });
+        let err_ready = pump_pipe(&mut stderr, |bytes| stderr_capture.push(bytes));
+        out_ready || err_ready
+    };
 
-    let stdout_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        bytes
-    });
-    let stderr_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes);
-        bytes
-    });
-
-    let (status, timed_out) = loop {
+    let outcome = loop {
+        if cancelled.load(Ordering::Relaxed) {
+            break Err("Запуск отменён".to_string());
+        }
         match child.try_wait() {
-            Ok(Some(status)) => break (status, false),
-            Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(25)),
+            Ok(Some(status)) => break Ok((Some(status), false)),
             Ok(None) => {
-                let _ = child.kill();
-                let status = child
-                    .wait()
-                    .map_err(|err| format!("Не удалось остановить зависший процесс: {}", err))?;
-                break (status, true);
+                let ready = drain(&mut cargo_output);
+                let deadline = match cargo_output
+                    .as_ref()
+                    .and_then(|output| output.runtime_started)
+                {
+                    Some(runtime_started) => {
+                        (runtime_started + RUN_TIMEOUT).min(started + timeout + RUN_TIMEOUT)
+                    }
+                    None => started + timeout,
+                };
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break Ok((None, true));
+                }
+                if !ready {
+                    thread::sleep(POLL_INTERVAL.min(remaining));
+                }
             }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Ошибка ожидания процесса: {}", err));
-            }
+            Err(err) => break Err(format!("Ошибка ожидания процесса: {}", err)),
         }
     };
 
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| "Поток чтения stdout аварийно завершился".to_string())?;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| "Поток чтения stderr аварийно завершился".to_string())?;
+    // Kill managed descendants even after the leader exits. Never wait for
+    // pipe EOF: a descendant outside the process group/job may hold a writer.
+    tree.terminate();
+    let cleanup_started = Instant::now();
+    let mut status = outcome.as_ref().ok().and_then(|(status, _)| *status);
+    if status.is_none() {
+        let _ = child.kill();
+        while cleanup_started.elapsed() < CLEANUP_TIMEOUT {
+            match child.try_wait() {
+                Ok(Some(exit_status)) => {
+                    status = Some(exit_status);
+                    break;
+                }
+                Ok(None) => thread::sleep(POLL_INTERVAL),
+                Err(_) => break,
+            }
+        }
+    }
+    let (_, timed_out) = outcome?;
+    while cleanup_started.elapsed() < CLEANUP_TIMEOUT && drain(&mut cargo_output) {}
+    if let Some(cargo) = cargo_output {
+        cargo.flush_plain_output(&mut stdout_capture);
+    }
 
     Ok(ProcessCapture {
         command: command_text,
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        diagnostic_dir,
+        stdout: stdout_capture.into_string(),
+        stderr: stderr_capture.into_string(),
         status,
         timed_out,
         duration_ms: started.elapsed().as_millis(),
     })
+}
+
+#[cfg(unix)]
+use std::os::fd::AsRawFd as PipeHandle;
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle as PipeHandle, FromRawHandle, OwnedHandle};
+
+// With one reader per pipe, bytes reported as available cannot disappear
+// between the readiness check and read. No reader threads or blocking joins.
+fn pump_pipe<P: Read + PipeHandle>(pipe: &mut Option<P>, mut on_bytes: impl FnMut(&[u8])) -> bool {
+    let Some(reader) = pipe.as_mut() else {
+        return false;
+    };
+    let mut buffer = [0; 16 * 1024];
+    match read_ready(reader, &mut buffer) {
+        Ok(Some(count)) if count > 0 => {
+            on_bytes(&buffer[..count]);
+            true
+        }
+        Ok(None) => false,
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => false,
+        _ => {
+            *pipe = None;
+            false
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_ready(
+    reader: &mut (impl Read + PipeHandle),
+    buffer: &mut [u8],
+) -> io::Result<Option<usize>> {
+    let mut fd = libc::pollfd {
+        fd: reader.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `fd` is a valid single-element array; timeout zero never waits.
+    match unsafe { libc::poll(&mut fd, 1, 0) } {
+        0 => Ok(None),
+        -1 => Err(io::Error::last_os_error()),
+        _ if fd.revents & libc::POLLIN != 0 => reader.read(buffer).map(Some),
+        _ => Ok(Some(0)),
+    }
+}
+
+#[cfg(windows)]
+fn read_ready(
+    reader: &mut (impl Read + PipeHandle),
+    buffer: &mut [u8],
+) -> io::Result<Option<usize>> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    let mut available = 0;
+    // SAFETY: reader owns a valid pipe handle; only `available` is an output.
+    if unsafe {
+        PeekNamedPipe(
+            reader.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut available,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if available == 0 {
+        return Ok(None);
+    }
+    let count = (available as usize).min(buffer.len());
+    reader.read(&mut buffer[..count]).map(Some)
+}
+
+#[derive(Default)]
+struct ProcessTree {
+    #[cfg(unix)]
+    group: Option<libc::pid_t>,
+    #[cfg(windows)]
+    job: Option<OwnedHandle>,
+}
+
+impl ProcessTree {
+    #[cfg(unix)]
+    fn prepare(command: &mut Command) -> Self {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+        Self::default()
+    }
+
+    #[cfg(windows)]
+    fn prepare(_command: &mut Command) -> Self {
+        use std::{mem::size_of_val, ptr::null};
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        // SAFETY: null arguments create an unnamed, non-inheritable job.
+        let handle = unsafe { CreateJobObjectW(null(), null()) };
+        if handle.is_null() {
+            return Self::default();
+        }
+        // SAFETY: the successful call above transfers ownership of the handle.
+        let job = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: the buffer has the layout and size required by this job information class.
+        if unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of_val(&limits) as u32,
+            )
+        } == 0
+        {
+            return Self::default();
+        }
+        Self { job: Some(job) }
+    }
+
+    #[cfg(unix)]
+    fn attach(&mut self, child: &Child) {
+        self.group = libc::pid_t::try_from(child.id())
+            .ok()
+            .filter(|pid| *pid > 0);
+    }
+
+    #[cfg(windows)]
+    fn attach(&mut self, child: &Child) {
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        // Best effort: std spawns the child running, and an enclosing job may
+        // forbid nesting. Pipe polling and the direct-child kill still apply.
+        if let Some(job) = &self.job {
+            // SAFETY: both handles remain valid for this call.
+            if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0
+            {
+                self.job = None;
+            }
+        }
+    }
+
+    fn terminate(&mut self) {
+        #[cfg(unix)]
+        if let Some(group) = self.group.take() {
+            // SAFETY: a negative nonzero PID addresses the child's process group.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+        #[cfg(windows)]
+        drop(self.job.take()); // KILL_ON_JOB_CLOSE terminates all assigned processes.
+    }
+}
+
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        self.terminate();
+    }
 }
 
 fn combine_stages(stages: Vec<(&str, ProcessCapture)>) -> RunOutput {
@@ -394,6 +731,7 @@ fn combine_stages(stages: Vec<(&str, ProcessCapture)>) -> RunOutput {
     let mut timed_out = false;
     let mut duration_ms = 0u128;
     let mut status_code = None;
+    let mut diagnostics = Vec::new();
 
     for (label, stage) in stages {
         commands.push(format!("{}: {}", label, stage.command));
@@ -401,16 +739,28 @@ fn combine_stages(stages: Vec<(&str, ProcessCapture)>) -> RunOutput {
             stdout_sections.push(format!("[{}]\n{}", label, stage.stdout));
         }
         if !stage.stderr.is_empty() {
+            for mut diagnostic in parse_compiler_diagnostics(&stage.stderr) {
+                diagnostic.file = diagnostic.file.and_then(|file| {
+                    if file
+                        .to_str()
+                        .is_some_and(|name| name.starts_with('<') && name.ends_with('>'))
+                    {
+                        return None;
+                    }
+                    let absolute = stage.diagnostic_dir.join(file);
+                    absolute.is_absolute().then_some(absolute)
+                });
+                diagnostics.push(diagnostic);
+            }
             stderr_sections.push(format!("[{}]\n{}", label, stage.stderr));
         }
-        success &= stage.status.success() && !stage.timed_out;
+        success &= stage.succeeded();
         timed_out |= stage.timed_out;
         duration_ms += stage.duration_ms;
-        status_code = stage.status.code();
+        status_code = stage.status.and_then(|status| status.code());
     }
 
     let stderr = stderr_sections.join("\n");
-    let diagnostics = parse_compiler_diagnostics(&stderr);
     RunOutput {
         command: commands.join("\n"),
         stdout: stdout_sections.join("\n"),
@@ -434,8 +784,16 @@ pub fn parse_compiler_diagnostics(stderr: &str) -> Vec<CompilerDiagnostic> {
     let mut result = Vec::new();
     let mut pending_rust: Option<(DiagnosticSeverity, String)> = None;
     let lines: Vec<&str> = stderr.lines().collect();
+    let traceback_message = lines.iter().enumerate().rev().find_map(|(index, line)| {
+        let trimmed = line.trim();
+        (!trimmed.is_empty() && !trimmed.starts_with("File ") && !trimmed.starts_with('^'))
+            .then(|| (index, trimmed.chars().take(1024).collect::<String>()))
+    });
 
     for (index, line) in lines.iter().enumerate() {
+        if result.len() >= 1024 {
+            break;
+        }
         if let Some(caps) = rust_header.captures(line.trim()) {
             let severity = severity_from_label(caps.get(1).map(|m| m.as_str()).unwrap_or("note"));
             let message = caps
@@ -478,17 +836,10 @@ pub fn parse_compiler_diagnostics(stderr: &str) -> Vec<CompilerDiagnostic> {
         }
 
         if let Some(caps) = python.captures(line) {
-            let message = lines
-                .iter()
-                .skip(index + 1)
-                .rev()
-                .find(|candidate| {
-                    let trimmed = candidate.trim();
-                    !trimmed.is_empty()
-                        && !trimmed.starts_with("File ")
-                        && !trimmed.starts_with("^")
-                })
-                .map(|value| value.trim().to_string())
+            let message = traceback_message
+                .as_ref()
+                .filter(|(line_index, _)| *line_index > index)
+                .map(|(_, message)| message.clone())
                 .unwrap_or_else(|| "Ошибка выполнения Python".to_string());
             result.push(CompilerDiagnostic {
                 file: caps.get(1).map(|m| PathBuf::from(m.as_str())),
@@ -520,6 +871,78 @@ fn parse_usize(value: Option<&str>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caps_capture_and_marks_overflow() {
+        let mut capture = CaptureBuffer::default();
+        capture.push(&vec![b'x'; CAPTURE_LIMIT]);
+        capture.push(b"discarded");
+        let output = capture.into_string();
+        assert_eq!(output.len(), CAPTURE_LIMIT + TRUNCATED.len());
+        assert!(output.ends_with(TRUNCATED));
+    }
+
+    #[test]
+    fn cargo_build_marker_switches_to_runtime_output_across_chunks() {
+        let mut cargo = CargoBuildOutput::default();
+        let mut output = CaptureBuffer::default();
+        cargo.push(
+            b"{\"reason\":\"compiler-artifact\"}\n{\"reason\":\"build-",
+            &mut output,
+        );
+        assert!(cargo.runtime_started.is_none());
+        cargo.push(
+            b"finished\",\"success\":true}\nprogram output\n",
+            &mut output,
+        );
+        assert!(cargo.runtime_started.is_some());
+        assert_eq!(output.into_string(), "program output\n");
+    }
+
+    #[test]
+    fn resolves_each_diagnostic_against_its_stage_directory() {
+        let base = std::env::current_dir().unwrap();
+        let make_capture = |directory: &str, stderr: &str| ProcessCapture {
+            command: String::new(),
+            diagnostic_dir: base.join(directory),
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+            status: None,
+            timed_out: false,
+            duration_ms: 0,
+        };
+        let output = combine_stages(vec![
+            (
+                "one",
+                make_capture("first", "error: broken\n --> src/demo.rs:1:2"),
+            ),
+            (
+                "two",
+                make_capture("second", "src/demo.rs:3:4: error: broken"),
+            ),
+        ]);
+        assert_eq!(
+            output.diagnostics[0].file,
+            Some(base.join("first/src/demo.rs"))
+        );
+        assert_eq!(
+            output.diagnostics[1].file,
+            Some(base.join("second/src/demo.rs"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn returns_after_leader_exit_despite_inherited_pipes() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30 & printf done"]);
+        let started = Instant::now();
+        let output =
+            capture_command(command, Duration::from_secs(2), &AtomicBool::new(false)).unwrap();
+        assert!(output.succeeded());
+        assert_eq!(output.stdout, "done");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn parses_rustc_diagnostics() {

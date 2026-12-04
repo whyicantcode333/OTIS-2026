@@ -1,7 +1,9 @@
 use crate::model::history::CommandHistory;
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Состояние одного открытого документа (одной вкладки редактора).
 /// Не зависит от библиотеки FLTK — чистая бизнес-логика (Domain Model).
@@ -86,7 +88,11 @@ impl Document {
     /// Проверяет, является ли вкладка совершенно чистой стартовой заглушкой
     /// (не привязана к файлу, пуста и не редактировалась).
     pub fn is_pristine_empty(&self) -> bool {
-        self.file_path.is_none() && !self.is_dirty && self.current_content.is_empty()
+        self.file_path.is_none()
+            && !self.is_dirty
+            && self.current_content.is_empty()
+            && !self.history.can_undo()
+            && !self.history.can_redo()
     }
 
     /// Обновляет текст документа, увеличивает номер ревизии и пересчитывает флаг `is_dirty`.
@@ -114,7 +120,10 @@ impl Document {
     /// Сохраняет документ по указанному пути и сбрасывает флаг несохранённых изменений `*`.
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
         let path_buf = path.as_ref().to_path_buf();
-        fs::write(&path_buf, &self.current_content).map_err(|err| {
+        write_atomically(&path_buf, |file| {
+            file.write_all(self.current_content.as_bytes())
+        })
+        .map_err(|err| {
             format!(
                 "Не удалось сохранить файл «{}»:\n{}",
                 path_buf.display(),
@@ -232,6 +241,85 @@ impl Document {
     }
 }
 
+fn write_atomically(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    // Сохраняем по цели символической ссылки, не заменяя саму ссылку.
+    let destination = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path)?,
+        Ok(_) => path.to_path_buf(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(error) => return Err(error),
+    };
+    let permissions = match fs::metadata(&destination) {
+        Ok(meta) if meta.is_file() => {
+            // Проверяем право записи без усечения существующего файла.
+            OpenOptions::new().write(true).open(&destination)?;
+            Some(meta.permissions())
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Ожидался обычный файл",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let parent = destination
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..128 {
+        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(
+            ".ideeditor-save-{}-{serial}.tmp",
+            std::process::id()
+        ));
+        if destination
+            .file_name()
+            .zip(temp.file_name())
+            .is_some_and(|(destination, temp)| destination.eq_ignore_ascii_case(temp))
+        {
+            continue;
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&temp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let prepared = (|| {
+            write(&mut file)?;
+            if let Some(permissions) = &permissions {
+                file.set_permissions(permissions.clone())?;
+            }
+            file.sync_all()
+        })();
+        drop(file);
+        // Временный файл находится на том же томе: ни запись, ни отказ rename
+        // не меняют старый файл. Нельзя предварительно удалять destination.
+        let committed = prepared.and_then(|()| fs::rename(&temp, &destination));
+        if committed.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        return committed;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Не удалось создать временный файл для сохранения",
+    ))
+}
+
 /// Аккуратно сокращает середину сверхдлинного пути (`C:\Users\...\ideeditor\src\main.rs`),
 /// сохраняя начало пути и имя файла в конце.
 fn compact_path_middle(path: &str, max_chars: usize) -> String {
@@ -249,8 +337,33 @@ fn compact_path_middle(path: &str, max_chars: usize) -> String {
     format!("{head}{ellipsis}{tail}")
 }
 
-/// Переносит маркеры в сохранившемся тексте до и после изменённого диапазона.
+/// Переносит маркеры в сохранившемся тексте, в том числе между несколькими правками.
 fn move_breakpoints(breakpoints: &mut HashSet<usize>, old: &str, new: &str) {
+    let (prefix, suffix) = shared_text_edges(old, new);
+    let old_change = &old.as_bytes()[prefix..old.len() - suffix];
+    let new_change = &new.as_bytes()[prefix..new.len() - suffix];
+    if old_change.contains(&b'\n') && new_change.contains(&b'\n') {
+        let head = old.as_bytes()[..prefix]
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |end| end + 1);
+        let tail = old.as_bytes()[old.len() - suffix..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(0, |start| suffix - start - 1);
+        if move_breakpoints_by_lines(
+            breakpoints,
+            &old[head..old.len() - tail],
+            &new[head..new.len() - tail],
+            line_breaks(&old.as_bytes()[..head]),
+        ) {
+            return;
+        }
+    }
+    move_breakpoints_in_hunk(breakpoints, old, new, 0, (prefix, suffix));
+}
+
+fn shared_text_edges(old: &str, new: &str) -> (usize, usize) {
     let prefix = old
         .bytes()
         .zip(new.bytes())
@@ -262,14 +375,27 @@ fn move_breakpoints(breakpoints: &mut HashSet<usize>, old: &str, new: &str) {
         .zip(new.as_bytes()[prefix..].iter().rev())
         .take_while(|(old, new)| old == new)
         .count();
+    (prefix, suffix)
+}
+
+fn line_breaks(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&byte| byte == b'\n').count()
+}
+
+fn move_breakpoints_in_hunk(
+    breakpoints: &mut HashSet<usize>,
+    old: &str,
+    new: &str,
+    preceding_lines: usize,
+    (prefix, suffix): (usize, usize),
+) {
     // Считаем только ASCII-переводы строк, поэтому границы срезов могут быть внутри UTF-8.
-    let line_breaks = |bytes: &[u8]| bytes.iter().filter(|&&byte| byte == b'\n').count();
     let old_breaks = line_breaks(&old.as_bytes()[prefix..old.len() - suffix]);
     let new_breaks = line_breaks(&new.as_bytes()[prefix..new.len() - suffix]);
     if old_breaks == new_breaks {
         return;
     }
-    let start_line = line_breaks(&old.as_bytes()[..prefix]) + 1;
+    let start_line = preceding_lines + line_breaks(&old.as_bytes()[..prefix]) + 1;
     let end_line = start_line + old_breaks;
     let starts_in_line = old.as_bytes()[..prefix]
         .iter()
@@ -289,6 +415,121 @@ fn move_breakpoints(breakpoints: &mut HashSet<usize>, old: &str, new: &str) {
             }
         })
         .collect();
+}
+
+fn move_breakpoints_by_lines(
+    breakpoints: &mut HashSet<usize>,
+    old: &str,
+    new: &str,
+    preceding_lines: usize,
+) -> bool {
+    const MAX_DIFF_CELLS: usize = 1_000_000;
+    let (height, width) = (
+        old.split_inclusive('\n').count() + 1,
+        new.split_inclusive('\n').count() + 1,
+    );
+    if height.saturating_mul(width) > MAX_DIFF_CELLS {
+        return false;
+    }
+    let old_lines: Vec<_> = old.split_inclusive('\n').collect();
+    let new_lines: Vec<_> = new.split_inclusive('\n').collect();
+    // Находим неизменные строки, разделяющие правки, даже если суммарное число строк не изменилось.
+    let mut lcs = vec![0u32; height * width];
+    for i in (0..old_lines.len()).rev() {
+        for j in (0..new_lines.len()).rev() {
+            lcs[i * width + j] = if old_lines[i] == new_lines[j] {
+                lcs[(i + 1) * width + j + 1] + 1
+            } else {
+                lcs[(i + 1) * width + j].max(lcs[i * width + j + 1])
+            };
+        }
+    }
+    let mut move_hunk = |old, new, line| {
+        move_breakpoints_in_hunk(breakpoints, old, new, line, shared_text_edges(old, new));
+    };
+    let (mut i, mut j) = (0, 0);
+    let (mut old_offset, mut new_offset) = (0, 0);
+    let (mut old_start, mut new_start) = (0, 0);
+    let mut hunk_line = preceding_lines;
+    while i < old_lines.len() && j < new_lines.len() {
+        if old_lines[i] == new_lines[j] {
+            if old_start != old_offset || new_start != new_offset {
+                move_hunk(
+                    &old[old_start..old_offset],
+                    &new[new_start..new_offset],
+                    hunk_line,
+                );
+            }
+            old_offset += old_lines[i].len();
+            new_offset += new_lines[j].len();
+            i += 1;
+            j += 1;
+            (old_start, new_start) = (old_offset, new_offset);
+            hunk_line = preceding_lines + j;
+        } else if lcs[(i + 1) * width + j] >= lcs[i * width + j + 1] {
+            old_offset += old_lines[i].len();
+            i += 1;
+        } else {
+            new_offset += new_lines[j].len();
+            j += 1;
+        }
+    }
+    move_hunk(&old[old_start..], &new[new_start..], hunk_line);
+    true
+}
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path) -> Option<(u64, [u8; 16])> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+
+    #[repr(C)]
+    struct FileIdInfo {
+        volume_serial_number: u64,
+        file_id: [u8; 16],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: std::os::windows::io::RawHandle,
+            info_class: i32,
+            info: *mut FileIdInfo,
+            size: u32,
+        ) -> i32;
+    }
+
+    const FILE_ID_INFO_CLASS: i32 = 18;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .open(path)
+        .ok()?;
+    let mut info = FileIdInfo {
+        volume_serial_number: 0,
+        file_id: [0; 16],
+    };
+    // SAFETY: дескриптор открыт, а буфер соответствует размеру и layout FILE_ID_INFO.
+    let success = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_ID_INFO_CLASS,
+            &mut info,
+            size_of::<FileIdInfo>() as u32,
+        )
+    };
+    (success != 0 && info.file_id != [0; 16]).then_some((info.volume_serial_number, info.file_id))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity(_path: &Path) -> Option<()> {
+    None
 }
 
 /// Менеджер всех открытых документов (модель многовкладочного редактора).
@@ -372,11 +613,13 @@ impl Workspace {
             .filter(|doc| Some(doc.id) != except_id)
             .filter_map(|doc| doc.file_path.as_deref().map(|candidate| (doc, candidate)));
         let canonical = fs::canonicalize(path).ok();
+        let identity = canonical.as_deref().and_then(file_identity);
         candidates.find_map(|(doc, candidate)| {
             (candidate == path
                 || canonical.as_ref().is_some_and(|target| {
                     fs::canonicalize(candidate).is_ok_and(|resolved| resolved == *target)
-                }))
+                })
+                || identity.is_some_and(|target| file_identity(candidate) == Some(target)))
             .then_some(doc)
         })
     }
@@ -453,6 +696,31 @@ mod tests {
     }
 
     #[test]
+    fn empty_untitled_document_with_either_history_stack_is_not_pristine() {
+        use crate::model::history::TextEditCommand;
+
+        let mut doc = Document::new_empty(1, 1);
+        assert!(doc.is_pristine_empty());
+
+        doc.history.record(TextEditCommand::new(0, "", "x", 0, 1));
+        doc.update_text("x".into());
+        let mut undone = doc.current_content.clone();
+        assert_eq!(doc.history.undo(&mut undone).unwrap(), Some(0));
+        doc.update_text(undone);
+        assert!(!doc.is_dirty);
+        assert!(!doc.is_pristine_empty());
+
+        let mut redone = doc.current_content.clone();
+        assert_eq!(doc.history.redo(&mut redone).unwrap(), Some(1));
+        doc.update_text(redone);
+        doc.history.record(TextEditCommand::new(0, "x", "", 1, 0));
+        doc.update_text(String::new());
+        assert!(doc.history.can_undo());
+        assert!(!doc.history.can_redo());
+        assert!(!doc.is_pristine_empty());
+    }
+
+    #[test]
     fn untitled_numbers_are_reused_when_tabs_close() {
         let mut ws = Workspace::new();
         let id1 = ws.create_empty_doc();
@@ -492,6 +760,85 @@ mod tests {
         let _ = fs::remove_file(&temp_path);
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn workspace_detects_hard_link_aliases_and_save_replaces_only_the_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("original.txt");
+        let alias = temp.path().join("alias.txt");
+        fs::write(&path, "old content").unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+
+        let mut workspace = Workspace::new();
+        let (id, _) = workspace.open_doc(&path).unwrap();
+        assert_eq!(workspace.open_doc(&alias).unwrap(), (id, false));
+        let draft = workspace.create_empty_doc();
+        workspace
+            .get_mut(draft)
+            .unwrap()
+            .update_text("draft".into());
+        assert!(workspace.save_doc_as(draft, &alias).is_err());
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "old content");
+
+        workspace.get_mut(id).unwrap().update_text("updated".into());
+        workspace.save_doc_as(id, &path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "updated");
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "old content");
+    }
+
+    #[test]
+    fn failed_atomic_write_leaves_original_contents_and_cleans_up_temporary_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("document.txt");
+        fs::write(&path, "old content").unwrap();
+
+        let result = write_atomically(&path, |file| {
+            file.write_all(b"incomplete new content")?;
+            assert_eq!(fs::read_to_string(&path).unwrap(), "old content");
+            Err(io::Error::other("simulated write failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old content");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_save_as_keeps_previous_path_saved_contents_and_dirty_flag() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("document.txt");
+        fs::write(&path, "old content").unwrap();
+        let mut doc = Document::open_from_path(1, &path).unwrap();
+        doc.update_text("new content".into());
+
+        assert!(doc.save_as(temp.path()).is_err());
+        assert_eq!(doc.file_path.as_deref(), Some(path.as_path()));
+        assert_eq!(doc.saved_content, "old content");
+        assert_eq!(doc.current_content, "new content");
+        assert!(doc.is_dirty);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_save_follows_a_symlink_and_preserves_target_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("original.txt");
+        let link = temp.path().join("link.txt");
+        fs::write(&path, "original").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        symlink("original.txt", &link).unwrap();
+        let mut doc = Document::open_from_path(1, &link).unwrap();
+        doc.update_text("updated".into());
+        doc.save().unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "updated");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
     #[test]
     fn opening_nonexistent_file_returns_err_instead_of_panic() {
         let result = Document::open_from_path(1, "nonexistent_dir_12345/missing.rs");
@@ -524,6 +871,22 @@ mod tests {
         assert_eq!(doc.sorted_breakpoints(), vec![2, 3]);
         doc.update_text("fn main() {\n    finish();\n}\n".into());
         assert_eq!(doc.sorted_breakpoints(), vec![2]);
+    }
+
+    #[test]
+    fn breakpoints_follow_unchanged_lines_between_disjoint_edits_and_back() {
+        let mut doc = Document::new_empty(1, 1);
+        let original = "head\nremove\nkeep\ntail\n";
+        let replaced = "head\nkeep\ninsert\ntail\n";
+        doc.update_text(original.into());
+        doc.toggle_breakpoint(2);
+        doc.toggle_breakpoint(3);
+        doc.toggle_breakpoint(4);
+
+        doc.update_text(replaced.into());
+        assert_eq!(doc.sorted_breakpoints(), vec![2, 4]);
+        doc.update_text(original.into());
+        assert_eq!(doc.sorted_breakpoints(), vec![3, 4]);
     }
 
     #[test]

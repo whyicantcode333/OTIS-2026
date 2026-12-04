@@ -52,6 +52,7 @@ struct HeaderThemeState {
     ui_skin: UiSkin,
     controls_style: WindowControlsStyle,
     title: String,
+    document_dirty: bool,
     hovered_dot: Option<usize>,
     pressed_dot: Option<usize>,
     watch_active: bool,
@@ -154,6 +155,7 @@ impl CustomTitleBar {
             ui_skin: cfg.ui_skin,
             controls_style: cfg.window_controls,
             title: initial_title.to_string(),
+            document_dirty: false,
             hovered_dot: None,
             pressed_dot: None,
             watch_active: false,
@@ -306,15 +308,19 @@ impl CustomTitleBar {
                             let win_w = win_ref.clone();
                             app::add_timeout3(0.05, move |handle| {
                                 let mut s = st_w.borrow_mut();
-                                if s.pressed_dot.is_some() {
-                                    app::repeat_timeout3(0.05, handle);
-                                    return;
-                                }
-                                if !win_w.shown() {
+                                let widget_alive = !wid_w.was_deleted();
+                                if !widget_alive || win_w.was_deleted() || !win_w.shown() {
                                     s.hovered_dot = None;
+                                    s.pressed_dot = None;
                                     s.watch_active = false;
                                     drop(s);
-                                    wid_w.redraw();
+                                    if widget_alive {
+                                        wid_w.redraw();
+                                    }
+                                    return;
+                                }
+                                if s.pressed_dot.is_some() {
+                                    app::repeat_timeout3(0.05, handle);
                                     return;
                                 }
                                 let (mx_root, my_root) = app::get_mouse();
@@ -348,6 +354,11 @@ impl CustomTitleBar {
                     };
 
                 match ev {
+                    Event::Push | Event::Released
+                        if app::event_mouse_button() != MouseButton::Left =>
+                    {
+                        false
+                    }
                     Event::Enter | Event::Move => {
                         let hit = active_hit(app::event_x(), app::event_y());
                         let changed = {
@@ -473,8 +484,27 @@ impl CustomTitleBar {
                         ));
                         draw::draw_rounded_rect(px, py, pill_w, pill_h, 6);
 
+                        let dot_size = 6;
+                        let dot_gap = 6;
+                        let text_w = if s.document_dirty {
+                            let w = pill_w - dot_gap - dot_size;
+                            let tx = px + (w - tw) / 2;
+                            let (r, g, b) = s.neon_rgb;
+                            draw::set_draw_color(fltk_rgb(r, g, b));
+                            draw::draw_pie(
+                                tx + tw + dot_gap,
+                                py + (pill_h - dot_size) / 2,
+                                dot_size,
+                                dot_size,
+                                0.0,
+                                360.0,
+                            );
+                            w
+                        } else {
+                            pill_w
+                        };
                         draw::set_draw_color(fltk_rgb(s.muted_rgb.0, s.muted_rgb.1, s.muted_rgb.2));
-                        draw::draw_text2(badge_text, px, py, pill_w, pill_h, Align::Center);
+                        draw::draw_text2(badge_text, px, py, text_w, pill_h, Align::Center);
                     }
                 } else if w.w() >= 48 {
                     draw::set_font(Font::Helvetica, 13);
@@ -491,6 +521,9 @@ impl CustomTitleBar {
             let mut win_drag = win.clone();
             let drag_session = Rc::new(RefCell::new(DragSession::default()));
             drag_widget.handle(move |_w, ev| match ev {
+                Event::Push | Event::Released if app::event_mouse_button() != MouseButton::Left => {
+                    false
+                }
                 Event::Push => {
                     if allow_maximize && app::event_clicks() {
                         drag_session.borrow_mut().active = false;
@@ -549,7 +582,7 @@ impl CustomTitleBar {
                     win_drag.set_pos(mx - dx, my - dy);
                     true
                 }
-                Event::Released => {
+                Event::Released | Event::Hide | Event::Deactivate => {
                     drag_session.borrow_mut().active = false;
                     true
                 }
@@ -678,6 +711,15 @@ impl CustomTitleBar {
         }
     }
 
+    pub fn set_document_dirty(&mut self, dirty: bool) {
+        let mut s = self.state.borrow_mut();
+        if s.document_dirty != dirty {
+            s.document_dirty = dirty;
+            drop(s);
+            self.drag_widget.redraw();
+        }
+    }
+
     /// Синхронизирует подсветку кнопок раскладки в правом верхнем углу (`◧` боковая / `⬓` нижняя консоль).
     pub fn set_layout_state(&mut self, sidebar_open: bool, bottom_open: bool) {
         let mut s = self.state.borrow_mut();
@@ -744,7 +786,12 @@ impl CustomTitleBar {
 }
 
 /// Создаёт компактный уголок изменения размера в правом нижнем углу безрамочного окна.
-pub fn create_resize_grip(win: &Window, cfg: &EditorStyleConfig) -> (Widget, GripColor) {
+pub fn create_resize_grip(
+    win: &Window,
+    cfg: &EditorStyleConfig,
+    min_width: i32,
+    min_height: i32,
+) -> (Widget, GripColor) {
     let chrome = cfg.chrome_palette();
     let grip_color = Rc::new(RefCell::new(chrome.muted_fg));
 
@@ -764,7 +811,7 @@ pub fn create_resize_grip(win: &Window, cfg: &EditorStyleConfig) -> (Widget, Gri
 
     {
         let mut win_rsz = win.clone();
-        let start_geom = Rc::new(RefCell::new((0i32, 0i32, 0i32, 0i32)));
+        let mut start_geom = None;
         grip.handle(move |_w, ev| match ev {
             Event::Enter => {
                 win_rsz.set_cursor(Cursor::NWSE);
@@ -774,25 +821,35 @@ pub fn create_resize_grip(win: &Window, cfg: &EditorStyleConfig) -> (Widget, Gri
                 win_rsz.set_cursor(Cursor::Default);
                 true
             }
-            Event::Push => {
-                if !win_rsz.maximize_active() {
-                    *start_geom.borrow_mut() = (
+            Event::Push if app::event_mouse_button() == MouseButton::Left => {
+                start_geom = (!win_rsz.maximize_active()).then(|| {
+                    (
                         app::event_x_root(),
                         app::event_y_root(),
                         win_rsz.w(),
                         win_rsz.h(),
-                    );
-                }
-                true
+                    )
+                });
+                start_geom.is_some()
             }
             Event::Drag => {
-                if !win_rsz.maximize_active() {
-                    let (sx, sy, sw, sh) = *start_geom.borrow();
-                    let nw = (sw + (app::event_x_root() - sx)).max(720);
-                    let nh = (sh + (app::event_y_root() - sy)).max(460);
+                if !win_rsz.maximize_active()
+                    && let Some((sx, sy, sw, sh)) = start_geom
+                {
+                    let nw = (sw + (app::event_x_root() - sx)).max(min_width);
+                    let nh = (sh + (app::event_y_root() - sy)).max(min_height);
                     win_rsz.set_size(nw, nh);
+                    return true;
                 }
-                true
+                false
+            }
+            Event::Released if app::event_mouse_button() == MouseButton::Left => {
+                start_geom.take().is_some()
+            }
+            Event::Hide | Event::Deactivate => {
+                start_geom = None;
+                win_rsz.set_cursor(Cursor::Default);
+                false
             }
             _ => false,
         });
@@ -1237,6 +1294,9 @@ where
         };
 
         sash.handle(move |w, ev| match ev {
+            Event::Push | Event::Released if app::event_mouse_button() != MouseButton::Left => {
+                false
+            }
             Event::Enter | Event::Move => {
                 win_cur.set_cursor(resize_cursor);
                 if !hov.get() {
@@ -1295,6 +1355,15 @@ where
                 }
                 w.redraw();
                 true
+            }
+            Event::Hide | Event::Deactivate => {
+                let was_hovered = hov.replace(false);
+                let was_dragging = drg.replace(false);
+                if was_hovered || was_dragging {
+                    win_cur.set_cursor(Cursor::Default);
+                    w.redraw();
+                }
+                false
             }
             _ => false,
         });

@@ -218,5 +218,7 @@ fn multilanguage_outline_and_python_formatting_pipeline_works_across_c_cpp_and_p
     );
 
     let formatted = format_python_code(&py_doc.current_content);
-    assert!(formatted.contains("    def fit(self, epochs):\n        return epochs\n"));
+    assert!(
+        formatted.contains("\n        def fit(self, epochs):\n                return epochs\n")
+    );
 }

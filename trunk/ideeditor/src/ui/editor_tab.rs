@@ -214,6 +214,13 @@ pub fn build_fltk_style_table(cfg: &EditorStyleConfig) -> Vec<StyleTableEntryExt
     entries
 }
 
+struct ModifyContext {
+    buffer: TextBuffer,
+    styles: TextBuffer,
+    syntax: Rc<RefCell<String>>,
+    replaying: Rc<Cell<bool>>,
+}
+
 /// Визуальный компонент одной вкладки редактора внутри контейнера `Tabs`.
 #[derive(Clone)]
 pub struct EditorTab {
@@ -231,6 +238,7 @@ pub struct EditorTab {
     highlight_matching_brackets: bool,
     last_decorated_cursor: Cell<i32>,
     is_replaying_history: Rc<Cell<bool>>,
+    modify_context: Rc<RefCell<Option<ModifyContext>>>,
 }
 
 impl EditorTab {
@@ -437,40 +445,53 @@ impl EditorTab {
         }
 
         let is_replaying_history = Rc::new(Cell::new(false));
-        let replay_flag = Rc::clone(&is_replaying_history);
-        let syntax_sync = Rc::clone(&syntax_styles);
-        let mut style_sync = style_buffer.clone();
-        let buffer_reader = buffer.clone();
+        let modify_context = Rc::new(RefCell::new(Some(ModifyContext {
+            buffer: buffer.clone(),
+            styles: style_buffer.clone(),
+            syntax: Rc::clone(&syntax_styles),
+            replaying: Rc::clone(&is_replaying_history),
+        })));
+        // FLTK 1.5.24 does not expose a callback registration token. A weak reference
+        // keeps this callback from retaining its own native text buffer.
+        let weak_context = Rc::downgrade(&modify_context);
         let sender_modify = sender;
         buffer.add_modify_callback(move |pos, inserted, deleted, _restyled, deleted_text| {
             if inserted <= 0 && deleted <= 0 {
                 return;
             }
+            let Some(context) = weak_context.upgrade() else {
+                return;
+            };
+            let mut context = context.borrow_mut();
+            let Some(context) = context.as_mut() else {
+                return;
+            };
 
             if deleted > 0 {
-                style_sync.remove(pos, pos + deleted);
+                context.styles.remove(pos, pos + deleted);
             }
             if inserted > 0 {
-                style_sync.insert(pos, &"A".repeat(inserted as usize));
+                context.styles.insert(pos, &"A".repeat(inserted as usize));
             }
 
             {
-                let mut syntax = syntax_sync.borrow_mut();
+                let mut syntax = context.syntax.borrow_mut();
                 let start = pos.max(0) as usize;
                 let end = start.saturating_add(deleted.max(0) as usize);
                 if end <= syntax.len() {
                     syntax.replace_range(start..end, &"A".repeat(inserted.max(0) as usize));
                 } else {
-                    *syntax = "A".repeat(buffer_reader.length().max(0) as usize);
+                    *syntax = "A".repeat(context.buffer.length().max(0) as usize);
                 }
             }
 
-            if replay_flag.get() {
+            if context.replaying.get() {
                 return;
             }
 
             let inserted_text = if inserted > 0 {
-                buffer_reader
+                context
+                    .buffer
                     .text_range(pos, pos + inserted)
                     .unwrap_or_default()
             } else {
@@ -601,10 +622,19 @@ impl EditorTab {
             highlight_matching_brackets: style_cfg.highlight_matching_brackets,
             last_decorated_cursor: Cell::new(-1),
             is_replaying_history,
+            modify_context,
         };
         tab.apply_style_config(style_cfg);
         tab.adjust_gutter_width();
         tab
+    }
+
+    /// Delete the detached widget tree with its buffers still alive.
+    pub fn dispose(self) {
+        self.modify_context.borrow_mut().take();
+        if !self.container.was_deleted() {
+            Flex::delete(self.container);
+        }
     }
 
     pub fn apply_style_config(&mut self, cfg: &EditorStyleConfig) {

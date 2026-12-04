@@ -27,6 +27,16 @@ use fltk::{
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 pub const BOTTOM_PANEL_HEIGHT: i32 = 210;
+pub const BOTTOM_PANEL_INFO_MIN_HEIGHT: i32 = 105;
+pub const BOTTOM_PANEL_SEARCH_MIN_HEIGHT: i32 = 190;
+
+const PANEL_HEADER_HEIGHT: i32 = 34;
+const PANEL_GAP: i32 = 4;
+const SEARCH_COMPACT_BELOW: i32 = 460;
+const SEARCH_FIELD_PAD: i32 = 6;
+const SEARCH_FIELD_HEIGHT: i32 = 30;
+const SEARCH_COMPACT_FIELD_HEIGHT: i32 = 24;
+const SEARCH_COMPACT_FIELD_GAP: i32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NavigationTarget {
@@ -86,7 +96,7 @@ impl BottomPanel {
         let mut labels = Vec::new();
         let mut root = Flex::default().with_type(FlexType::Column);
         root.set_frame(FrameType::FlatBox);
-        root.set_pad(4);
+        root.set_pad(PANEL_GAP);
 
         let mut header = Flex::default().with_type(FlexType::Row);
         header.set_margins(8, 4, 8, 2);
@@ -112,23 +122,21 @@ impl BottomPanel {
         header.fixed(&close_button, 34);
 
         header.end();
-        root.fixed(&header, 34);
+        root.fixed(&header, PANEL_HEADER_HEIGHT);
 
         let mut content = Group::default();
+        content.set_clip_children(true);
 
         let mut search_pane = Flex::new(content.x(), content.y(), content.w(), content.h(), None)
             .with_type(FlexType::Column);
         search_pane.set_margins(8, 2, 8, 6);
         search_pane.set_pad(5);
 
-        // Поля и кнопки разделены на две строки, чтобы все действия оставались
-        // видимыми даже при открытой боковой панели и небольшой ширине окна.
-        let mut search_fields = Flex::default().with_type(FlexType::Row);
-        search_fields.set_pad(6);
+        // На узкой панели поля складываются в две строки, оставляя место для ввода.
+        let mut search_fields = Group::default();
 
         let mut find_label = Frame::default().with_label("Найти:");
         find_label.set_align(Align::Right | Align::Inside);
-        search_fields.fixed(&find_label, 52);
         labels.push(find_label);
 
         let mut find_input = Input::default();
@@ -142,7 +150,6 @@ impl BottomPanel {
 
         let mut replace_label = Frame::default().with_label("Заменить на:");
         replace_label.set_align(Align::Right | Align::Inside);
-        search_fields.fixed(&replace_label, 94);
         labels.push(replace_label);
 
         let replace_input = Input::default();
@@ -151,39 +158,33 @@ impl BottomPanel {
         regex_check.clear_visible_focus();
         regex_check.set_tooltip("Использовать регулярное выражение");
         regex_check.emit(sender, AppMsg::SearchQueryChanged);
-        search_fields.fixed(&regex_check, 72);
 
         let mut case_check = CheckButton::default().with_label("Aa");
         case_check.clear_visible_focus();
         case_check.set_tooltip("Учитывать регистр");
         case_check.set_value(true);
         case_check.emit(sender, AppMsg::SearchQueryChanged);
-        search_fields.fixed(&case_check, 48);
 
         search_fields.end();
-        search_pane.fixed(&search_fields, 30);
+        search_fields.resize_callback(layout_search_fields);
+        search_pane.fixed(&search_fields, SEARCH_FIELD_HEIGHT);
 
-        let mut search_actions = Flex::default().with_type(FlexType::Row);
-        search_actions.set_pad(7);
-        let _action_spacer = Frame::default();
+        let mut search_actions = Group::default();
 
         let mut find_button = Button::default().with_label("Найти");
         find_button.emit(sender, AppMsg::SearchFind);
-        search_actions.fixed(&find_button, 88);
 
         let mut next_button = Button::default().with_label("След.");
         next_button.emit(sender, AppMsg::SearchNext);
-        search_actions.fixed(&next_button, 82);
 
         let mut replace_button = Button::default().with_label("Заменить");
         replace_button.emit(sender, AppMsg::SearchReplace);
-        search_actions.fixed(&replace_button, 104);
 
         let mut replace_all_button = Button::default().with_label("Заменить все");
         replace_all_button.emit(sender, AppMsg::SearchReplaceAll);
-        search_actions.fixed(&replace_all_button, 126);
 
         search_actions.end();
+        search_actions.resize_callback(layout_search_actions);
         search_pane.fixed(&search_actions, 32);
 
         let mut search_status =
@@ -258,11 +259,27 @@ impl BottomPanel {
         {
             let mut search_resize = search_pane.clone();
             let mut info_resize = info_pane.clone();
+            let status_resize = search_status.clone();
             content.resize_callback(move |_group, x, y, w, h| {
-                search_resize.resize(x, y, w, h);
-                search_resize.layout();
+                let header_pad = if w < 320 { 4 } else { 6 };
+                if header.pad() != header_pad {
+                    header.set_pad(header_pad);
+                    header.layout();
+                }
+                let compact = w < SEARCH_COMPACT_BELOW;
+                let fields_height = if compact {
+                    2 * SEARCH_COMPACT_FIELD_HEIGHT + SEARCH_COMPACT_FIELD_GAP
+                } else {
+                    SEARCH_FIELD_HEIGHT
+                };
+                search_resize.fixed(&search_fields, fields_height);
+                search_resize.fixed(&search_actions, if compact { 26 } else { 32 });
+                search_resize.fixed(&status_resize, if compact { 25 } else { 30 });
+                // Info can shrink below the hidden Search pane's intrinsic height.
+                let search_content_min =
+                    BOTTOM_PANEL_SEARCH_MIN_HEIGHT - PANEL_HEADER_HEIGHT - PANEL_GAP;
+                search_resize.resize(x, y, w, h.max(search_content_min));
                 info_resize.resize(x, y, w, h);
-                info_resize.layout();
             });
         }
 
@@ -452,6 +469,13 @@ impl BottomPanel {
 
     pub fn is_info_mode(&self) -> bool {
         self.mode == PanelMode::Info
+    }
+
+    pub fn min_height(&self) -> i32 {
+        match self.mode {
+            PanelMode::Search => BOTTOM_PANEL_SEARCH_MIN_HEIGHT,
+            PanelMode::Info => BOTTOM_PANEL_INFO_MIN_HEIGHT,
+        }
     }
 
     pub fn update_info(&mut self, line: usize, column: usize, breakpoints: &[usize]) {
@@ -662,6 +686,68 @@ impl BottomPanel {
                 column: diagnostic.column,
             }),
         );
+    }
+}
+
+fn layout_search_fields(fields: &mut Group, x: i32, y: i32, w: i32, h: i32) {
+    let place_row = |top, height, cells: &[(i32, i32)]| {
+        let mut left = x;
+        for &(index, width) in cells {
+            if let Some(mut widget) = fields.child(index) {
+                widget.resize(left, top, width, height);
+            }
+            left += width + SEARCH_FIELD_PAD;
+        }
+    };
+    if h > SEARCH_FIELD_HEIGHT {
+        let row_h = SEARCH_COMPACT_FIELD_HEIGHT;
+        let label_w = 94;
+        let find_w = (w - label_w - 72 - 48 - 3 * SEARCH_FIELD_PAD).max(0);
+        let replace_w = (w - label_w - SEARCH_FIELD_PAD).max(0);
+        place_row(y, row_h, &[(0, label_w), (1, find_w), (4, 72), (5, 48)]);
+        place_row(
+            y + row_h + SEARCH_COMPACT_FIELD_GAP,
+            row_h,
+            &[(2, label_w), (3, replace_w)],
+        );
+    } else {
+        let available = (w - 52 - 94 - 72 - 48 - 5 * SEARCH_FIELD_PAD).max(0);
+        place_row(
+            y,
+            h,
+            &[
+                (0, 52),
+                (1, available / 2),
+                (2, 94),
+                (3, available - available / 2),
+                (4, 72),
+                (5, 48),
+            ],
+        );
+    }
+}
+
+fn layout_search_actions(actions: &mut Group, x: i32, y: i32, w: i32, h: i32) {
+    let normal = [88, 82, 104, 126];
+    let compact = [52, 52, 74, 100];
+    let normal_total: i32 = normal.iter().sum();
+    let compact_total: i32 = compact.iter().sum();
+    let gap = if h < 32 { 4 } else { 7 };
+    let capacity = (w - 3 * gap).max(0);
+    let widths: [i32; 4] = std::array::from_fn(|i| {
+        if capacity < compact_total {
+            compact[i] * capacity / compact_total
+        } else {
+            let extra = (capacity - compact_total).min(normal_total - compact_total);
+            compact[i] + (normal[i] - compact[i]) * extra / (normal_total - compact_total)
+        }
+    });
+    let mut left = x + w - widths.iter().sum::<i32>() - 3 * gap;
+    for (index, width) in widths.into_iter().enumerate() {
+        if let Some(mut button) = actions.child(index as i32) {
+            button.resize(left, y, width, h);
+        }
+        left += width + gap;
     }
 }
 
