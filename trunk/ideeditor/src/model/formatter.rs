@@ -85,64 +85,20 @@ fn scan_line_for_braces(line: &str, state: &mut LexState, depth: &mut usize) {
 
     while i < bytes.len() {
         if state.block_comment_depth > 0 {
-            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                state.block_comment_depth += 1;
-                i += 2;
-            } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                state.block_comment_depth -= 1;
-                i += 2;
-            } else {
-                i += 1;
-            }
+            i = step_block_comment(bytes, i, &mut state.block_comment_depth);
             continue;
         }
 
-        if let Some(mode) = state.string_mode {
-            match mode {
-                StringMode::Quoted => {
-                    if bytes[i] == b'\\' {
-                        i = (i + 2).min(bytes.len());
-                    } else if bytes[i] == b'"' {
-                        state.string_mode = None;
-                        i += 1;
-                    } else {
-                        i += 1;
-                    }
-                }
-                StringMode::Raw { hashes } => {
-                    if bytes[i] == b'"' && raw_string_closes(bytes, i, hashes) {
-                        state.string_mode = None;
-                        i += 1 + hashes;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
+        if state.string_mode.is_some() {
+            i = step_string_mode(bytes, i, &mut state.string_mode);
             continue;
         }
 
         if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
             break;
         }
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            state.block_comment_depth = 1;
-            i += 2;
-            continue;
-        }
-        if let Some((hashes, content_start)) = raw_string_opens(bytes, i) {
-            state.string_mode = Some(StringMode::Raw { hashes });
-            i = content_start;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            state.string_mode = Some(StringMode::Quoted);
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'\''
-            && let Some(end) = try_scan_char_literal(line, i)
-        {
-            i = end;
+        if let Some(next_i) = try_enter_comment_or_literal(line, i, state) {
+            i = next_i;
             continue;
         }
 
@@ -153,6 +109,62 @@ fn scan_line_for_braces(line: &str, state: &mut LexState, depth: &mut usize) {
         }
         i += 1;
     }
+}
+
+fn step_block_comment(bytes: &[u8], i: usize, depth: &mut usize) -> usize {
+    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        *depth += 1;
+        i + 2
+    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+        *depth -= 1;
+        i + 2
+    } else {
+        i + 1
+    }
+}
+
+fn step_string_mode(bytes: &[u8], i: usize, string_mode: &mut Option<StringMode>) -> usize {
+    match *string_mode {
+        Some(StringMode::Quoted) => {
+            if bytes[i] == b'\\' {
+                (i + 2).min(bytes.len())
+            } else if bytes[i] == b'"' {
+                *string_mode = None;
+                i + 1
+            } else {
+                i + 1
+            }
+        }
+        Some(StringMode::Raw { hashes }) => {
+            if bytes[i] == b'"' && raw_string_closes(bytes, i, hashes) {
+                *string_mode = None;
+                i + 1 + hashes
+            } else {
+                i + 1
+            }
+        }
+        None => i + 1,
+    }
+}
+
+fn try_enter_comment_or_literal(line: &str, i: usize, state: &mut LexState) -> Option<usize> {
+    let bytes = line.as_bytes();
+    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        state.block_comment_depth = 1;
+        return Some(i + 2);
+    }
+    if let Some((hashes, content_start)) = raw_string_opens(bytes, i) {
+        state.string_mode = Some(StringMode::Raw { hashes });
+        return Some(content_start);
+    }
+    if bytes[i] == b'"' {
+        state.string_mode = Some(StringMode::Quoted);
+        return Some(i + 1);
+    }
+    if bytes[i] == b'\'' {
+        return try_scan_char_literal(line, i);
+    }
+    None
 }
 
 fn raw_string_opens(bytes: &[u8], start: usize) -> Option<(usize, usize)> {

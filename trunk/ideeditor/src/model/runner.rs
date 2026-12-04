@@ -1,5 +1,6 @@
 use regex::Regex;
 use std::{
+    ffi::OsStr,
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -137,13 +138,13 @@ impl Drop for BackgroundRunner {
 pub fn is_supported_source(path: &Path) -> bool {
     matches!(
         path.extension()
-            .and_then(|ext| ext.to_str())
+            .and_then(OsStr::to_str)
             .map(str::to_ascii_lowercase)
             .as_deref(),
         Some("rs" | "py" | "pyw" | "c" | "cc" | "cpp" | "cxx")
     ) || path
         .file_name()
-        .and_then(|name| name.to_str())
+        .and_then(OsStr::to_str)
         .is_some_and(|name| name.eq_ignore_ascii_case("Cargo.toml"))
 }
 
@@ -166,7 +167,7 @@ fn run_source_file_with_cancel(path: &Path, cancelled: &AtomicBool) -> Result<Ru
 
     if path
         .file_name()
-        .and_then(|name| name.to_str())
+        .and_then(OsStr::to_str)
         .is_some_and(|name| name.eq_ignore_ascii_case("Cargo.toml"))
     {
         return run_cargo_project(path, cancelled);
@@ -174,7 +175,7 @@ fn run_source_file_with_cancel(path: &Path, cancelled: &AtomicBool) -> Result<Ru
 
     let extension = path
         .extension()
-        .and_then(|ext| ext.to_str())
+        .and_then(OsStr::to_str)
         .map(str::to_ascii_lowercase)
         .ok_or_else(|| "Невозможно определить тип файла без расширения".to_string())?;
 
@@ -402,7 +403,7 @@ fn temporary_executable_path(source: &Path) -> PathBuf {
         .as_nanos();
     let stem = source
         .file_stem()
-        .and_then(|stem| stem.to_str())
+        .and_then(OsStr::to_str)
         .unwrap_or("program");
     let file_name = if cfg!(target_os = "windows") {
         format!("ideeditor_{}_{}_{}.exe", stem, std::process::id(), stamp)

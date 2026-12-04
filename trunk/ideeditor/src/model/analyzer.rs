@@ -1,6 +1,6 @@
 use crate::model::lexer::highlight_rust_to_style_string;
 use regex::{NoExpand, Regex, RegexBuilder};
-use std::path::Path;
+use std::{ffi::OsStr, path::Path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceLanguage {
@@ -14,9 +14,9 @@ pub enum SourceLanguage {
 impl SourceLanguage {
     pub fn from_path_and_text(path: Option<&Path>, text: &str) -> Self {
         if let Some(ext) = path
-            .and_then(|p| p.extension())
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
+            .and_then(Path::extension)
+            .and_then(OsStr::to_str)
+            .map(str::to_ascii_lowercase)
         {
             match ext.as_str() {
                 "rs" => return Self::Rust,
@@ -138,8 +138,8 @@ pub fn extract_symbols_for_document(
         SourceLanguage::Rust => extract_symbols(text),
         SourceLanguage::C | SourceLanguage::Cpp => {
             let is_header = path
-                .and_then(|p| p.extension())
-                .and_then(|e| e.to_str())
+                .and_then(Path::extension)
+                .and_then(OsStr::to_str)
                 .is_some_and(|ext| {
                     matches!(
                         ext.to_ascii_lowercase().as_str(),
@@ -279,149 +279,68 @@ pub fn extract_c_cpp_symbols(text: &str, include_prototypes: bool) -> Vec<CodeSy
     let sanitized = sanitize_c_cpp_strings_and_comments(text);
     let mut symbols = Vec::new();
 
-    // 1. Директивы `#define NAME`
-    let define_re = Regex::new(r#"(?m)^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)"#)
-        .expect("Корректное Regex #define");
-    for caps in define_re.captures_iter(&sanitized) {
-        if let Some(m) = caps.get(1) {
-            symbols.push(CodeSymbol {
-                name: m.as_str().to_string(),
-                kind: SymbolKind::Macro,
-                line: byte_offset_to_line(&sanitized, m.start()),
-                byte_pos: m.start(),
-            });
-        }
-    }
+    collect_regex_symbols(
+        &sanitized,
+        r#"(?m)^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)"#,
+        SymbolKind::Macro,
+        &mut symbols,
+    );
+    collect_regex_symbols(
+        &sanitized,
+        r#"(?m)^[ \t]*using\s+([A-Za-z_][A-Za-z0-9_]*)\s*="#,
+        SymbolKind::TypeAlias,
+        &mut symbols,
+    );
+    collect_regex_symbols(
+        &sanitized,
+        r#"(?m)^[ \t]*typedef\b[^;{}]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*;"#,
+        SymbolKind::TypeAlias,
+        &mut symbols,
+    );
 
-    // 2. Псевдонимы `using Name = ...` и `typedef ... Name;`
-    let using_re = Regex::new(r#"(?m)^[ \t]*using\s+([A-Za-z_][A-Za-z0-9_]*)\s*="#)
-        .expect("Корректное Regex using");
-    for caps in using_re.captures_iter(&sanitized) {
-        if let Some(m) = caps.get(1) {
-            symbols.push(CodeSymbol {
-                name: m.as_str().to_string(),
-                kind: SymbolKind::TypeAlias,
-                line: byte_offset_to_line(&sanitized, m.start()),
-                byte_pos: m.start(),
-            });
-        }
-    }
-
-    let typedef_re = Regex::new(r#"(?m)^[ \t]*typedef\b[^;{}]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*;"#)
-        .expect("Корректное Regex typedef");
-    for caps in typedef_re.captures_iter(&sanitized) {
-        if let Some(m) = caps.get(1) {
-            symbols.push(CodeSymbol {
-                name: m.as_str().to_string(),
-                kind: SymbolKind::TypeAlias,
-                line: byte_offset_to_line(&sanitized, m.start()),
-                byte_pos: m.start(),
-            });
-        }
-    }
-
-    // 3. Обход областей видимости `{ ... }` верхнего уровня и внутри `namespace`/`class`/`struct`/`union`
     let container_type_re = Regex::new(
         r#"\b(?P<kw>namespace|class|struct|union|enum)\s+(?:(?:class|struct)\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_:]*)"#,
     )
     .expect("Корректное Regex контейнеров C/C++");
 
-    let mut scope_stack: Vec<(bool, Option<String>)> = Vec::new(); // (is_container_scope, container_name)
+    let mut scope_stack: Vec<(bool, Option<String>)> = Vec::new();
     let bytes = sanitized.as_bytes();
     let mut stmt_start = 0usize;
     let mut paren_depth = 0i32;
     let mut idx = 0usize;
 
     while idx < bytes.len() {
-        let ch = bytes[idx];
-        // Пропускаем строки препроцессора `#...` в сканере операторов
-        if ch == b'#'
-            && sanitized[..idx]
-                .rsplit('\n')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .is_empty()
-        {
-            while idx < bytes.len() && bytes[idx] != b'\n' {
-                idx += 1;
-            }
+        if bytes[idx] == b'#' && is_preprocessor_line_start(&sanitized, idx) {
+            idx = skip_to_line_end(bytes, idx);
             stmt_start = idx + 1;
             idx += 1;
             continue;
         }
 
-        match ch {
+        match bytes[idx] {
             b'(' => paren_depth += 1,
             b')' => paren_depth = (paren_depth - 1).max(0),
             b';' if paren_depth == 0 => {
-                let in_container = scope_stack.iter().all(|(is_cont, _)| *is_cont);
-                if in_container && include_prototypes {
-                    let header_slice = &sanitized[stmt_start..idx];
-                    let enclosing = scope_stack
-                        .iter()
-                        .rev()
-                        .find_map(|(_, name)| name.as_deref());
-                    if let Some(sym) = parse_c_cpp_callable_header(
-                        header_slice,
-                        stmt_start,
+                if include_prototypes {
+                    try_push_c_cpp_prototype(
                         &sanitized,
-                        enclosing,
-                        true,
-                    ) {
-                        symbols.push(sym);
-                    }
+                        stmt_start,
+                        idx,
+                        &scope_stack,
+                        &mut symbols,
+                    );
                 }
                 stmt_start = idx + 1;
             }
             b'{' if paren_depth == 0 => {
-                let in_container = scope_stack.iter().all(|(is_cont, _)| *is_cont);
-                let header_slice = &sanitized[stmt_start..idx];
-                let mut next_scope = (false, None);
-
-                if in_container {
-                    if header_slice.contains("extern ") && !header_slice.contains('(') {
-                        next_scope = (true, None);
-                    } else if !header_slice.contains('(')
-                        && let Some(caps) = container_type_re.captures(header_slice)
-                    {
-                        let kw = &caps["kw"];
-                        let raw_name = caps["name"].to_string();
-                        let name_pos =
-                            stmt_start + caps.name("name").map(|m| m.start()).unwrap_or(0);
-                        let kind = match kw {
-                            "namespace" => SymbolKind::Namespace,
-                            "class" => SymbolKind::Class,
-                            "struct" => SymbolKind::Struct,
-                            "union" => SymbolKind::Union,
-                            _ => SymbolKind::Enum,
-                        };
-                        symbols.push(CodeSymbol {
-                            name: raw_name.clone(),
-                            kind,
-                            line: byte_offset_to_line(&sanitized, name_pos),
-                            byte_pos: name_pos,
-                        });
-                        if matches!(kw, "namespace" | "class" | "struct" | "union") {
-                            next_scope = (true, Some(raw_name));
-                        }
-                    } else {
-                        let enclosing = scope_stack
-                            .iter()
-                            .rev()
-                            .find_map(|(_, name)| name.as_deref());
-                        if let Some(sym) = parse_c_cpp_callable_header(
-                            header_slice,
-                            stmt_start,
-                            &sanitized,
-                            enclosing,
-                            false,
-                        ) {
-                            symbols.push(sym);
-                        }
-                    }
-                }
-
+                let next_scope = enter_c_cpp_brace_scope(
+                    &sanitized,
+                    stmt_start,
+                    idx,
+                    &container_type_re,
+                    &scope_stack,
+                    &mut symbols,
+                );
                 scope_stack.push(next_scope);
                 stmt_start = idx + 1;
             }
@@ -437,6 +356,125 @@ pub fn extract_c_cpp_symbols(text: &str, include_prototypes: bool) -> Vec<CodeSy
     symbols.sort_by_key(|s| s.byte_pos);
     symbols.dedup_by(|a, b| a.line == b.line && a.name == b.name);
     symbols
+}
+
+fn collect_regex_symbols(
+    sanitized: &str,
+    pattern: &str,
+    kind: SymbolKind,
+    symbols: &mut Vec<CodeSymbol>,
+) {
+    let re = Regex::new(pattern).expect("Корректное Regex символов C/C++");
+    for caps in re.captures_iter(sanitized) {
+        if let Some(m) = caps.get(1) {
+            symbols.push(CodeSymbol {
+                name: m.as_str().to_string(),
+                kind,
+                line: byte_offset_to_line(sanitized, m.start()),
+                byte_pos: m.start(),
+            });
+        }
+    }
+}
+
+fn is_preprocessor_line_start(sanitized: &str, idx: usize) -> bool {
+    sanitized[..idx]
+        .rsplit('\n')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .is_empty()
+}
+
+fn skip_to_line_end(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() && bytes[idx] != b'\n' {
+        idx += 1;
+    }
+    idx
+}
+
+fn enclosing_container_name(scope_stack: &[(bool, Option<String>)]) -> Option<&str> {
+    scope_stack
+        .iter()
+        .rev()
+        .find_map(|(_, name)| name.as_deref())
+}
+
+fn try_push_c_cpp_prototype(
+    sanitized: &str,
+    stmt_start: usize,
+    idx: usize,
+    scope_stack: &[(bool, Option<String>)],
+    symbols: &mut Vec<CodeSymbol>,
+) {
+    if !scope_stack.iter().all(|(is_cont, _)| *is_cont) {
+        return;
+    }
+    let header_slice = &sanitized[stmt_start..idx];
+    let enclosing = enclosing_container_name(scope_stack);
+    if let Some(sym) =
+        parse_c_cpp_callable_header(header_slice, stmt_start, sanitized, enclosing, true)
+    {
+        symbols.push(sym);
+    }
+}
+
+fn enter_c_cpp_brace_scope(
+    sanitized: &str,
+    stmt_start: usize,
+    idx: usize,
+    container_type_re: &Regex,
+    scope_stack: &[(bool, Option<String>)],
+    symbols: &mut Vec<CodeSymbol>,
+) -> (bool, Option<String>) {
+    if !scope_stack.iter().all(|(is_cont, _)| *is_cont) {
+        return (false, None);
+    }
+    let header_slice = &sanitized[stmt_start..idx];
+    if header_slice.contains("extern ") && !header_slice.contains('(') {
+        return (true, None);
+    }
+    if !header_slice.contains('(')
+        && let Some(caps) = container_type_re.captures(header_slice)
+    {
+        return register_c_cpp_container(sanitized, stmt_start, &caps, symbols);
+    }
+    let enclosing = enclosing_container_name(scope_stack);
+    if let Some(sym) =
+        parse_c_cpp_callable_header(header_slice, stmt_start, sanitized, enclosing, false)
+    {
+        symbols.push(sym);
+    }
+    (false, None)
+}
+
+fn register_c_cpp_container(
+    sanitized: &str,
+    stmt_start: usize,
+    caps: &regex::Captures<'_>,
+    symbols: &mut Vec<CodeSymbol>,
+) -> (bool, Option<String>) {
+    let kw = &caps["kw"];
+    let raw_name = caps["name"].to_string();
+    let name_pos = stmt_start + caps.name("name").map_or(0, |m| m.start());
+    let kind = match kw {
+        "namespace" => SymbolKind::Namespace,
+        "class" => SymbolKind::Class,
+        "struct" => SymbolKind::Struct,
+        "union" => SymbolKind::Union,
+        _ => SymbolKind::Enum,
+    };
+    symbols.push(CodeSymbol {
+        name: raw_name.clone(),
+        kind,
+        line: byte_offset_to_line(sanitized, name_pos),
+        byte_pos: name_pos,
+    });
+    if matches!(kw, "namespace" | "class" | "struct" | "union") {
+        (true, Some(raw_name))
+    } else {
+        (false, None)
+    }
 }
 
 fn parse_c_cpp_callable_header(
@@ -607,79 +645,21 @@ fn visual_indent_columns(line: &str) -> usize {
 fn sanitize_python_strings_and_comments(text: &str) -> String {
     let src = text.as_bytes();
     let mut out = src.to_vec();
-    let len = src.len();
     let mut i = 0usize;
 
-    while i < len {
+    while i < src.len() {
         let b = src[i];
         if b == b'#' {
-            while i < len && src[i] != b'\n' {
-                if src[i] != b'\r' {
-                    out[i] = b' ';
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'\'' || b == b'"' {
-            let quote = b;
-            let triple = i + 2 < len && src[i + 1] == quote && src[i + 2] == quote;
-            if triple {
-                out[i] = b' ';
-                out[i + 1] = b' ';
-                out[i + 2] = b' ';
-                i += 3;
-                while i < len {
-                    if src[i] == b'\\' && i + 1 < len {
-                        if !matches!(src[i], b'\n' | b'\r') {
-                            out[i] = b' ';
-                        }
-                        if !matches!(src[i + 1], b'\n' | b'\r') {
-                            out[i + 1] = b' ';
-                        }
-                        i += 2;
-                        continue;
-                    }
-                    if i + 2 < len && src[i] == quote && src[i + 1] == quote && src[i + 2] == quote
-                    {
-                        out[i] = b' ';
-                        out[i + 1] = b' ';
-                        out[i + 2] = b' ';
-                        i += 3;
-                        break;
-                    }
-                    if !matches!(src[i], b'\n' | b'\r') {
-                        out[i] = b' ';
-                    }
-                    i += 1;
-                }
-                continue;
+            i = mask_to_line_end(src, &mut out, i);
+        } else if b == b'\'' || b == b'"' {
+            if is_triple_quote_at(src, i, b) {
+                i = mask_python_triple_quoted(src, &mut out, i, b);
             } else {
-                out[i] = b' ';
-                i += 1;
-                while i < len && src[i] != b'\n' {
-                    if src[i] == b'\\' && i + 1 < len {
-                        out[i] = b' ';
-                        if !matches!(src[i + 1], b'\n' | b'\r') {
-                            out[i + 1] = b' ';
-                        }
-                        i += 2;
-                        continue;
-                    }
-                    if src[i] == quote {
-                        out[i] = b' ';
-                        i += 1;
-                        break;
-                    }
-                    if src[i] != b'\r' {
-                        out[i] = b' ';
-                    }
-                    i += 1;
-                }
-                continue;
+                i = mask_python_single_quoted(src, &mut out, i, b);
             }
+        } else {
+            i += 1;
         }
-        i += 1;
     }
 
     String::from_utf8(out).unwrap_or_else(|_| text.to_string())
@@ -688,71 +668,121 @@ fn sanitize_python_strings_and_comments(text: &str) -> String {
 fn sanitize_c_cpp_strings_and_comments(text: &str) -> String {
     let src = text.as_bytes();
     let mut out = src.to_vec();
-    let len = src.len();
     let mut i = 0usize;
 
-    while i < len {
-        // Однострочный комментарий `// ...`
-        if i + 1 < len && src[i] == b'/' && src[i + 1] == b'/' {
-            while i < len && src[i] != b'\n' {
-                if src[i] != b'\r' {
-                    out[i] = b' ';
-                }
-                i += 1;
-            }
-            continue;
-        }
-        // Многострочный комментарий `/* ... */`
-        if i + 1 < len && src[i] == b'/' && src[i + 1] == b'*' {
-            out[i] = b' ';
-            out[i + 1] = b' ';
-            i += 2;
-            while i < len {
-                if i + 1 < len && src[i] == b'*' && src[i + 1] == b'/' {
-                    out[i] = b' ';
-                    out[i + 1] = b' ';
-                    i += 2;
-                    break;
-                }
-                if !matches!(src[i], b'\n' | b'\r') {
-                    out[i] = b' ';
-                }
-                i += 1;
-            }
-            continue;
-        }
-        // Строковый или символьный литерал C/C++
-        if src[i] == b'"' || src[i] == b'\'' {
-            let quote = src[i];
-            out[i] = b' ';
+    while i < src.len() {
+        if src[i] == b'/' && src.get(i + 1) == Some(&b'/') {
+            i = mask_to_line_end(src, &mut out, i);
+        } else if src[i] == b'/' && src.get(i + 1) == Some(&b'*') {
+            i = mask_c_block_comment(src, &mut out, i);
+        } else if src[i] == b'"' || src[i] == b'\'' {
+            i = mask_c_quoted_literal(src, &mut out, i, src[i]);
+        } else {
             i += 1;
-            while i < len {
-                if src[i] == b'\\' && i + 1 < len {
-                    if !matches!(src[i], b'\n' | b'\r') {
-                        out[i] = b' ';
-                    }
-                    if !matches!(src[i + 1], b'\n' | b'\r') {
-                        out[i + 1] = b' ';
-                    }
-                    i += 2;
-                    continue;
-                }
-                if src[i] == quote {
-                    out[i] = b' ';
-                    i += 1;
-                    break;
-                }
-                if !matches!(src[i], b'\n' | b'\r') {
-                    out[i] = b' ';
-                }
-                i += 1;
-            }
-            continue;
         }
-        i += 1;
     }
 
     String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+#[inline]
+fn mask_non_newline(out: &mut [u8], idx: usize, byte: u8) {
+    if !matches!(byte, b'\n' | b'\r') {
+        out[idx] = b' ';
+    }
+}
+
+fn mask_escaped_pair(src: &[u8], out: &mut [u8], i: usize) -> usize {
+    mask_non_newline(out, i, src[i]);
+    mask_non_newline(out, i + 1, src[i + 1]);
+    i + 2
+}
+
+fn mask_to_line_end(src: &[u8], out: &mut [u8], mut i: usize) -> usize {
+    while i < src.len() && src[i] != b'\n' {
+        if src[i] != b'\r' {
+            out[i] = b' ';
+        }
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn is_triple_quote_at(src: &[u8], i: usize, quote: u8) -> bool {
+    src.get(i + 1) == Some(&quote) && src.get(i + 2) == Some(&quote)
+}
+
+fn mask_python_triple_quoted(src: &[u8], out: &mut [u8], start: usize, quote: u8) -> usize {
+    out[start..start + 3].fill(b' ');
+    let mut i = start + 3;
+    while i < src.len() {
+        if src[i] == b'\\' && i + 1 < src.len() {
+            i = mask_escaped_pair(src, out, i);
+            continue;
+        }
+        if src[i] == quote && is_triple_quote_at(src, i, quote) {
+            out[i..i + 3].fill(b' ');
+            return i + 3;
+        }
+        mask_non_newline(out, i, src[i]);
+        i += 1;
+    }
+    i
+}
+
+fn mask_python_single_quoted(src: &[u8], out: &mut [u8], start: usize, quote: u8) -> usize {
+    out[start] = b' ';
+    let mut i = start + 1;
+    while i < src.len() && src[i] != b'\n' {
+        if src[i] == b'\\' && i + 1 < src.len() {
+            i = mask_escaped_pair(src, out, i);
+            continue;
+        }
+        if src[i] == quote {
+            out[i] = b' ';
+            return i + 1;
+        }
+        if src[i] != b'\r' {
+            out[i] = b' ';
+        }
+        i += 1;
+    }
+    i
+}
+
+fn mask_c_block_comment(src: &[u8], out: &mut [u8], start: usize) -> usize {
+    out[start] = b' ';
+    out[start + 1] = b' ';
+    let mut i = start + 2;
+    while i < src.len() {
+        if src[i] == b'*' && src.get(i + 1) == Some(&b'/') {
+            out[i] = b' ';
+            out[i + 1] = b' ';
+            return i + 2;
+        }
+        mask_non_newline(out, i, src[i]);
+        i += 1;
+    }
+    i
+}
+
+fn mask_c_quoted_literal(src: &[u8], out: &mut [u8], start: usize, quote: u8) -> usize {
+    out[start] = b' ';
+    let mut i = start + 1;
+    while i < src.len() {
+        if src[i] == b'\\' && i + 1 < src.len() {
+            i = mask_escaped_pair(src, out, i);
+            continue;
+        }
+        if src[i] == quote {
+            out[i] = b' ';
+            return i + 1;
+        }
+        mask_non_newline(out, i, src[i]);
+        i += 1;
+    }
+    i
 }
 
 fn sanitize_strings_and_comments(text: &str) -> String {

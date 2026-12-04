@@ -1023,187 +1023,10 @@ impl EditorStyleConfig {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
 
-        // 1. Схема Windows Terminal (`windowsterminalthemes.dev`)
-        if let (Some(bg_hex), Some(fg_hex)) = (
-            obj.get("background").and_then(Value::as_str),
-            obj.get("foreground").and_then(Value::as_str),
-        ) {
-            let bg = parse_hex_rgb(bg_hex)
-                .ok_or_else(|| format!("Некорректный HEX-цвет background: {}", bg_hex))?;
-            let fg = parse_hex_rgb(fg_hex)
-                .ok_or_else(|| format!("Некорректный HEX-цвет foreground: {}", fg_hex))?;
-
-            let pick = |keys: &[&str], fallback: (u8, u8, u8)| -> (u8, u8, u8) {
-                for &k in keys {
-                    if let Some(rgb) = obj.get(k).and_then(Value::as_str).and_then(parse_hex_rgb) {
-                        return rgb;
-                    }
-                }
-                fallback
-            };
-
-            let mut imported = self.clone();
-            imported.background_rgb = bg;
-            let (gutter_bg, gutter_fg) = derive_gutter_from_bg_fg(bg, fg);
-            imported.gutter_bg_rgb = gutter_bg;
-            imported.gutter_fg_rgb = gutter_fg;
-
-            let kw = pick(
-                &["purple", "magenta", "brightPurple", "blue"],
-                (198, 120, 221),
-            );
-            let ty = pick(
-                &["cyan", "brightCyan", "brightBlue", "blue"],
-                (86, 182, 194),
-            );
-            let st = pick(&["green", "brightGreen"], (152, 195, 121));
-            let nu = pick(
-                &["yellow", "brightYellow", "red", "brightRed"],
-                (229, 192, 123),
-            );
-            let cm = pick(&["brightBlack", "selectionBackground"], gutter_fg);
-
-            imported.token_rules = [
-                rule(fg, FontSlantWeight::Regular),
-                rule(kw, FontSlantWeight::Bold),
-                rule(ty, FontSlantWeight::Bold),
-                rule(st, FontSlantWeight::Regular),
-                rule(nu, FontSlantWeight::Regular),
-                rule(cm, FontSlantWeight::Italic),
-            ];
+        if let Some(imported) = self.try_import_windows_terminal(obj)? {
             return Ok((imported, theme_name));
         }
-
-        // 2. Схема VS Code (`colors` + `tokenColors`) или Zed (`style` / `themes[0].style`)
-        let style_obj = obj
-            .get("colors")
-            .and_then(Value::as_object)
-            .or_else(|| obj.get("style").and_then(Value::as_object))
-            .or_else(|| {
-                obj.get("themes")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                    .and_then(|t| t.get("style"))
-                    .and_then(Value::as_object)
-            });
-
-        if let Some(colors) = style_obj {
-            let bg = colors
-                .get("editor.background")
-                .or_else(|| colors.get("background"))
-                .and_then(Value::as_str)
-                .and_then(parse_hex_rgb)
-                .ok_or_else(|| "В теме не найдено поле editor.background".to_string())?;
-            let fg = colors
-                .get("editor.foreground")
-                .or_else(|| colors.get("foreground"))
-                .or_else(|| colors.get("text"))
-                .and_then(Value::as_str)
-                .and_then(parse_hex_rgb)
-                .unwrap_or_else(|| {
-                    if is_rgb_dark(bg) {
-                        (226, 232, 240)
-                    } else {
-                        (30, 41, 59)
-                    }
-                });
-
-            let (def_gbg, def_gfg) = derive_gutter_from_bg_fg(bg, fg);
-            let gutter_bg = colors
-                .get("editorGutter.background")
-                .or_else(|| colors.get("editor.gutter.background"))
-                .and_then(Value::as_str)
-                .and_then(parse_hex_rgb)
-                .unwrap_or(def_gbg);
-            let gutter_fg = colors
-                .get("editorLineNumber.foreground")
-                .or_else(|| colors.get("editor.line_number"))
-                .and_then(Value::as_str)
-                .and_then(parse_hex_rgb)
-                .unwrap_or(def_gfg);
-
-            let mut kw = self.rule(TokenCategory::Keyword).rgb;
-            let mut ty = self.rule(TokenCategory::TypeOrMacro).rgb;
-            let mut st = self.rule(TokenCategory::StringLiteral).rgb;
-            let mut nu = self.rule(TokenCategory::NumberLiteral).rgb;
-            let mut cm = gutter_fg;
-
-            // Zed syntax map (`style.syntax`)
-            if let Some(syntax) = colors.get("syntax").and_then(Value::as_object) {
-                let zed_col = |key: &str| -> Option<(u8, u8, u8)> {
-                    syntax
-                        .get(key)?
-                        .get("color")?
-                        .as_str()
-                        .and_then(parse_hex_rgb)
-                };
-                if let Some(c) = zed_col("keyword") {
-                    kw = c;
-                }
-                if let Some(c) = zed_col("type").or_else(|| zed_col("function")) {
-                    ty = c;
-                }
-                if let Some(c) = zed_col("string") {
-                    st = c;
-                }
-                if let Some(c) = zed_col("number").or_else(|| zed_col("constant")) {
-                    nu = c;
-                }
-                if let Some(c) = zed_col("comment") {
-                    cm = c;
-                }
-            }
-
-            // VS Code `tokenColors`
-            if let Some(tokens) = obj.get("tokenColors").and_then(Value::as_array) {
-                for entry in tokens {
-                    let Some(hex) = entry
-                        .get("settings")
-                        .and_then(|s| s.get("foreground"))
-                        .and_then(Value::as_str)
-                        .and_then(parse_hex_rgb)
-                    else {
-                        continue;
-                    };
-                    let scopes = match entry.get("scope") {
-                        Some(Value::String(s)) => s.to_ascii_lowercase(),
-                        Some(Value::Array(arr)) => arr
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(",")
-                            .to_ascii_lowercase(),
-                        _ => continue,
-                    };
-                    if scopes.contains("keyword") || scopes.contains("storage") {
-                        kw = hex;
-                    } else if scopes.contains("entity.name.type")
-                        || scopes.contains("support.type")
-                        || scopes.contains("entity.name.function")
-                    {
-                        ty = hex;
-                    } else if scopes.contains("string") {
-                        st = hex;
-                    } else if scopes.contains("constant.numeric") {
-                        nu = hex;
-                    } else if scopes.contains("comment") {
-                        cm = hex;
-                    }
-                }
-            }
-
-            let mut imported = self.clone();
-            imported.background_rgb = bg;
-            imported.gutter_bg_rgb = gutter_bg;
-            imported.gutter_fg_rgb = gutter_fg;
-            imported.token_rules = [
-                rule(fg, FontSlantWeight::Regular),
-                rule(kw, FontSlantWeight::Bold),
-                rule(ty, FontSlantWeight::Bold),
-                rule(st, FontSlantWeight::Regular),
-                rule(nu, FontSlantWeight::Regular),
-                rule(cm, FontSlantWeight::Italic),
-            ];
+        if let Some(imported) = self.try_import_vscode_or_zed(obj)? {
             return Ok((imported, theme_name));
         }
 
@@ -1211,6 +1034,108 @@ impl EditorStyleConfig {
             "Не удалось распознать схему JSON (поддерживаются editor_styles.json, Windows Terminal и VS Code / Zed)"
                 .to_string(),
         )
+    }
+
+    fn try_import_windows_terminal(
+        &self,
+        obj: &serde_json::Map<String, Value>,
+    ) -> Result<Option<Self>, String> {
+        let (Some(bg_hex), Some(fg_hex)) = (
+            obj.get("background").and_then(Value::as_str),
+            obj.get("foreground").and_then(Value::as_str),
+        ) else {
+            return Ok(None);
+        };
+
+        let bg = parse_hex_rgb(bg_hex)
+            .ok_or_else(|| format!("Некорректный HEX-цвет background: {}", bg_hex))?;
+        let fg = parse_hex_rgb(fg_hex)
+            .ok_or_else(|| format!("Некорректный HEX-цвет foreground: {}", fg_hex))?;
+
+        let (gutter_bg, gutter_fg) = derive_gutter_from_bg_fg(bg, fg);
+        let kw = pick_hex_from_map(
+            obj,
+            &["purple", "magenta", "brightPurple", "blue"],
+            (198, 120, 221),
+        );
+        let ty = pick_hex_from_map(
+            obj,
+            &["cyan", "brightCyan", "brightBlue", "blue"],
+            (86, 182, 194),
+        );
+        let st = pick_hex_from_map(obj, &["green", "brightGreen"], (152, 195, 121));
+        let nu = pick_hex_from_map(
+            obj,
+            &["yellow", "brightYellow", "red", "brightRed"],
+            (229, 192, 123),
+        );
+        let cm = pick_hex_from_map(obj, &["brightBlack", "selectionBackground"], gutter_fg);
+
+        let mut imported = self.clone();
+        imported.background_rgb = bg;
+        imported.gutter_bg_rgb = gutter_bg;
+        imported.gutter_fg_rgb = gutter_fg;
+        imported.token_rules = build_imported_token_rules(fg, [kw, ty, st, nu, cm]);
+        Ok(Some(imported))
+    }
+
+    fn try_import_vscode_or_zed(
+        &self,
+        obj: &serde_json::Map<String, Value>,
+    ) -> Result<Option<Self>, String> {
+        let Some(colors) = find_vscode_or_zed_colors(obj) else {
+            return Ok(None);
+        };
+
+        let bg = colors
+            .get("editor.background")
+            .or_else(|| colors.get("background"))
+            .and_then(Value::as_str)
+            .and_then(parse_hex_rgb)
+            .ok_or_else(|| "В теме не найдено поле editor.background".to_string())?;
+        let default_fg = if is_rgb_dark(bg) {
+            (226, 232, 240)
+        } else {
+            (30, 41, 59)
+        };
+        let fg = pick_hex_from_map(
+            colors,
+            &["editor.foreground", "foreground", "text"],
+            default_fg,
+        );
+
+        let (def_gbg, def_gfg) = derive_gutter_from_bg_fg(bg, fg);
+        let gutter_bg = pick_hex_from_map(
+            colors,
+            &["editorGutter.background", "editor.gutter.background"],
+            def_gbg,
+        );
+        let gutter_fg = pick_hex_from_map(
+            colors,
+            &["editorLineNumber.foreground", "editor.line_number"],
+            def_gfg,
+        );
+
+        let mut palette = [
+            self.rule(TokenCategory::Keyword).rgb,
+            self.rule(TokenCategory::TypeOrMacro).rgb,
+            self.rule(TokenCategory::StringLiteral).rgb,
+            self.rule(TokenCategory::NumberLiteral).rgb,
+            gutter_fg,
+        ];
+        if let Some(syntax) = colors.get("syntax").and_then(Value::as_object) {
+            apply_zed_syntax_palette(syntax, &mut palette);
+        }
+        if let Some(tokens) = obj.get("tokenColors").and_then(Value::as_array) {
+            apply_vscode_token_colors(tokens, &mut palette);
+        }
+
+        let mut imported = self.clone();
+        imported.background_rgb = bg;
+        imported.gutter_bg_rgb = gutter_bg;
+        imported.gutter_fg_rgb = gutter_fg;
+        imported.token_rules = build_imported_token_rules(fg, palette);
+        Ok(Some(imported))
     }
 
     /// Сохраняет конфигурацию стилей в JSON-файл на диске.
@@ -1236,6 +1161,122 @@ impl EditorStyleConfig {
             Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
             Err(_) => Self::default(),
         }
+    }
+}
+
+fn pick_hex_from_map(
+    map: &serde_json::Map<String, Value>,
+    keys: &[&str],
+    fallback: (u8, u8, u8),
+) -> (u8, u8, u8) {
+    keys.iter()
+        .find_map(|&k| map.get(k).and_then(Value::as_str).and_then(parse_hex_rgb))
+        .unwrap_or(fallback)
+}
+
+fn build_imported_token_rules(fg: (u8, u8, u8), palette: [(u8, u8, u8); 5]) -> [TokenStyleRule; 6] {
+    let [kw, ty, st, nu, cm] = palette;
+    [
+        rule(fg, FontSlantWeight::Regular),
+        rule(kw, FontSlantWeight::Bold),
+        rule(ty, FontSlantWeight::Bold),
+        rule(st, FontSlantWeight::Regular),
+        rule(nu, FontSlantWeight::Regular),
+        rule(cm, FontSlantWeight::Italic),
+    ]
+}
+
+fn find_vscode_or_zed_colors(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<&serde_json::Map<String, Value>> {
+    obj.get("colors")
+        .and_then(Value::as_object)
+        .or_else(|| obj.get("style").and_then(Value::as_object))
+        .or_else(|| obj.get("themes")?.get(0)?.get("style")?.as_object())
+}
+
+fn zed_syntax_color(syntax: &serde_json::Map<String, Value>, key: &str) -> Option<(u8, u8, u8)> {
+    syntax
+        .get(key)?
+        .get("color")?
+        .as_str()
+        .and_then(parse_hex_rgb)
+}
+
+fn apply_zed_syntax_palette(
+    syntax: &serde_json::Map<String, Value>,
+    palette: &mut [(u8, u8, u8); 5],
+) {
+    if let Some(c) = zed_syntax_color(syntax, "keyword") {
+        palette[0] = c;
+    }
+    if let Some(c) =
+        zed_syntax_color(syntax, "type").or_else(|| zed_syntax_color(syntax, "function"))
+    {
+        palette[1] = c;
+    }
+    if let Some(c) = zed_syntax_color(syntax, "string") {
+        palette[2] = c;
+    }
+    if let Some(c) =
+        zed_syntax_color(syntax, "number").or_else(|| zed_syntax_color(syntax, "constant"))
+    {
+        palette[3] = c;
+    }
+    if let Some(c) = zed_syntax_color(syntax, "comment") {
+        palette[4] = c;
+    }
+}
+
+fn apply_vscode_token_colors(tokens: &[Value], palette: &mut [(u8, u8, u8); 5]) {
+    for entry in tokens {
+        let Some(hex) = entry
+            .get("settings")
+            .and_then(|s| s.get("foreground"))
+            .and_then(Value::as_str)
+            .and_then(parse_hex_rgb)
+        else {
+            continue;
+        };
+        let Some(scopes) = extract_vscode_scope_string(entry) else {
+            continue;
+        };
+        if let Some(slot) = classify_vscode_scope(&scopes) {
+            palette[slot] = hex;
+        }
+    }
+}
+
+fn extract_vscode_scope_string(entry: &Value) -> Option<String> {
+    match entry.get("scope") {
+        Some(Value::String(s)) => Some(s.to_ascii_lowercase()),
+        Some(Value::Array(arr)) => Some(
+            arr.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+                .to_ascii_lowercase(),
+        ),
+        _ => None,
+    }
+}
+
+fn classify_vscode_scope(scopes: &str) -> Option<usize> {
+    if scopes.contains("keyword") || scopes.contains("storage") {
+        Some(0)
+    } else if scopes.contains("entity.name.type")
+        || scopes.contains("support.type")
+        || scopes.contains("entity.name.function")
+    {
+        Some(1)
+    } else if scopes.contains("string") {
+        Some(2)
+    } else if scopes.contains("constant.numeric") {
+        Some(3)
+    } else if scopes.contains("comment") {
+        Some(4)
+    } else {
+        None
     }
 }
 

@@ -17,9 +17,10 @@ use ideeditor::{
             replace_all, replace_single,
         },
         async_highlighter::{BackgroundHighlighter, HighlightRequest},
-        document::Workspace,
+        document::{Document, Workspace},
         formatter::{format_python_code, format_rust_code},
         history::TextEditCommand,
+        lexer::TokenCategory,
         runner::{BackgroundRunner, RunOutput, RunRequest},
         style_config::{
             DEFAULT_CONFIG_FILENAME, EditorStyleConfig, ThemePreset, TokenStyleRule, UiSkin,
@@ -49,6 +50,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
     rc::Rc,
@@ -163,396 +165,422 @@ struct MainChromeWidgets<'a> {
     live_cfg: &'a Rc<RefCell<EditorStyleConfig>>,
 }
 
+struct IdeApp {
+    sender: app::Sender<AppMsg>,
+    highlighter: BackgroundHighlighter,
+    runner: BackgroundRunner,
+    style_config: EditorStyleConfig,
+    live_cfg: Rc<RefCell<EditorStyleConfig>>,
+    workspace: Workspace,
+    tabs_ui: Vec<EditorTab>,
+    build_states: HashMap<usize, BuildState>,
+    running_doc_id: Option<usize>,
+    defer_run_error_reveal: bool,
+    initial_layout: EditorLayout,
+    sidebar_visible: bool,
+    bottom_visible: bool,
+    console_doc_id: Option<usize>,
+    last_symbol_state: Option<(usize, u64)>,
+    sidebar_width: Rc<Cell<i32>>,
+    bottom_minimum: Rc<Cell<i32>>,
+    wind: Window,
+    titlebar: CustomTitleBar,
+    menubar: MenuBar,
+    center_row: Flex,
+    sidebar: CodeSidebar,
+    sidebar_splitter: Widget,
+    work_area: Flex,
+    tabs: EditorTabsHost,
+    bottom_dock: BottomDock,
+    bottom_panel: BottomPanel,
+    status_row: Flex,
+    status_bar: Frame,
+    status_corner: StatusCornerWidgets,
+    grip_color: Rc<RefCell<(u8, u8, u8)>>,
+    style_dialog: StyleDialog,
+}
+
 fn main() {
     let app = app::App::default();
     register_custom_frames();
     let (sender, receiver) = app::channel::<AppMsg>();
+    let mut ide = IdeApp::new(sender);
+    ide.open_initial_tabs();
+    ide.run_event_loop(&app, &receiver);
+}
 
-    let highlighter_sender = sender;
-    let highlighter = BackgroundHighlighter::new(move || {
-        highlighter_sender.send(AppMsg::HighlightReady);
-    });
-    let runner_sender = sender;
-    let runner = BackgroundRunner::new(move || {
-        runner_sender.send(AppMsg::RunnerReady);
-    });
+fn build_ide_menubar(bar: &mut Flex, sender: app::Sender<AppMsg>) -> MenuBar {
+    let mut menu = MenuBar::default();
+    menu.set_frame(FrameType::NoBox);
+    menu.set_text_size(14);
 
-    let mut style_config = EditorStyleConfig::load_or_default(DEFAULT_CONFIG_FILENAME);
-    apply_global_fltk_theme(&style_config);
-    let live_cfg = Rc::new(RefCell::new(style_config.clone()));
+    let items: &[(&str, Shortcut, MenuFlag, AppMsg)] = &[
+        (
+            "Файл/Новый\t",
+            Shortcut::Ctrl | 'n',
+            MenuFlag::Normal,
+            AppMsg::FileNew,
+        ),
+        (
+            "Файл/Открыть...\t",
+            Shortcut::Ctrl | 'o',
+            MenuFlag::Normal,
+            AppMsg::FileOpen,
+        ),
+        (
+            "Файл/Сохранить\t",
+            Shortcut::Ctrl | 's',
+            MenuFlag::Normal,
+            AppMsg::FileSave,
+        ),
+        (
+            "Файл/Сохранить как...\t",
+            Shortcut::Ctrl | Shortcut::Shift | 's',
+            MenuFlag::MenuDivider,
+            AppMsg::FileSaveAs,
+        ),
+        (
+            "Файл/Закрыть вкладку\t",
+            Shortcut::Ctrl | 'w',
+            MenuFlag::MenuDivider,
+            AppMsg::CloseActiveTab,
+        ),
+        (
+            "Файл/Выход\t",
+            Shortcut::Ctrl | 'q',
+            MenuFlag::Normal,
+            AppMsg::AppExit,
+        ),
+        (
+            "Правка/Отменить\t",
+            Shortcut::Ctrl | 'z',
+            MenuFlag::Normal,
+            AppMsg::EditUndo,
+        ),
+        (
+            "Правка/Повторить\t",
+            Shortcut::Ctrl | 'y',
+            MenuFlag::MenuDivider,
+            AppMsg::EditRedo,
+        ),
+        (
+            "Правка/Вырезать\t",
+            Shortcut::Ctrl | 'x',
+            MenuFlag::Normal,
+            AppMsg::EditCut,
+        ),
+        (
+            "Правка/Копировать\t",
+            Shortcut::Ctrl | 'c',
+            MenuFlag::Normal,
+            AppMsg::EditCopy,
+        ),
+        (
+            "Правка/Вставить\t",
+            Shortcut::Ctrl | 'v',
+            MenuFlag::Normal,
+            AppMsg::EditPaste,
+        ),
+        (
+            "Правка/Выделить всё\t",
+            Shortcut::Ctrl | 'a',
+            MenuFlag::MenuDivider,
+            AppMsg::EditSelectAll,
+        ),
+        (
+            "Правка/Найти и заменить...\t",
+            Shortcut::Ctrl | 'f',
+            MenuFlag::Normal,
+            AppMsg::ShowSearchPanel,
+        ),
+        (
+            "Правка/Автовыравнивание кода\t",
+            Shortcut::Ctrl | Shortcut::Alt | 'l',
+            MenuFlag::Normal,
+            AppMsg::FormatCode,
+        ),
+        (
+            "Правка/Поставить или снять breakpoint\t",
+            Shortcut::from_key(Key::F5),
+            MenuFlag::Normal,
+            AppMsg::ToggleBreakpointCurrent,
+        ),
+        (
+            "Вид/Структура кода\t",
+            Shortcut::Ctrl | 'b',
+            MenuFlag::Normal,
+            AppMsg::ToggleSidebar,
+        ),
+        (
+            "Вид/Нижняя панель\t",
+            Shortcut::Ctrl | 'j',
+            MenuFlag::MenuDivider,
+            AppMsg::ToggleBottomPanel,
+        ),
+        (
+            "Вид/Увеличить шрифт\t",
+            Shortcut::Ctrl | '=',
+            MenuFlag::Normal,
+            AppMsg::ZoomFontDelta(1),
+        ),
+        (
+            "Вид/Уменьшить шрифт\t",
+            Shortcut::Ctrl | '-',
+            MenuFlag::Normal,
+            AppMsg::ZoomFontDelta(-1),
+        ),
+        (
+            "Вид/Сбросить масштаб шрифта\t",
+            Shortcut::Ctrl | '0',
+            MenuFlag::MenuDivider,
+            AppMsg::ZoomFontReset,
+        ),
+        (
+            "Вид/Настройки стилей и шрифтов...\t",
+            Shortcut::Ctrl | Shortcut::Shift | 't',
+            MenuFlag::Normal,
+            AppMsg::OpenStyleDialog,
+        ),
+        (
+            "Вид/Импорт JSON-схемы из файла...\t",
+            Shortcut::None,
+            MenuFlag::MenuDivider,
+            AppMsg::StyleImportFileJson,
+        ),
+    ];
 
-    let mut workspace = Workspace::new();
-    let mut tabs_ui: Vec<EditorTab> = Vec::new();
-    let mut build_states: HashMap<usize, BuildState> = HashMap::new();
-    let mut running_doc_id = None;
-    let mut defer_run_error_reveal = false;
-    let layout_path = Path::new(LAYOUT_CONFIG_FILENAME);
-    let initial_layout = EditorLayout::load(layout_path);
-    let mut sidebar_visible = initial_layout.sidebar_visible;
-    let mut bottom_visible = false;
-
-    let mut wind = Window::default()
-        .with_size(INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT)
-        .with_label("Rust Text Editor")
-        .center_screen();
-    wind.set_border(false);
-    wind.make_resizable(true);
-    wind.size_range(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, 0, 0);
-
-    let mut outer = Flex::default_fill().with_type(FlexType::Column);
-    outer.set_margins(1, 1, 1, 1);
-    outer.set_pad(0);
-
-    let mut menubar_holder: Option<MenuBar> = None;
-    let mut titlebar = CustomTitleBar::new_ide_header(
-        &wind,
-        &style_config,
+    for &(label, shortcut, flag, ref msg) in items {
+        menu.add_emit(label, shortcut, flag, sender, msg.clone());
+    }
+    for preset in ThemePreset::DARK {
+        menu.add_emit(
+            &format!("Вид/Тёмные темы/{}\t", preset.display_name()),
+            Shortcut::None,
+            MenuFlag::Normal,
+            sender,
+            AppMsg::StyleApplyPreset(preset),
+        );
+    }
+    for preset in ThemePreset::LIGHT {
+        menu.add_emit(
+            &format!("Вид/Светлые темы/{}\t", preset.display_name()),
+            Shortcut::None,
+            MenuFlag::Normal,
+            sender,
+            AppMsg::StyleApplyPreset(preset),
+        );
+    }
+    for skin in UiSkin::ALL {
+        menu.add_emit(
+            &format!("Вид/Стиль граней UI/{}\t", skin.display_name()),
+            Shortcut::None,
+            MenuFlag::Normal,
+            sender,
+            AppMsg::StyleApplySkin(skin),
+        );
+    }
+    menu.add_emit(
+        "Сборка/Запустить текущий файл\t",
+        Shortcut::from_key(Key::F9),
+        MenuFlag::Normal,
         sender,
-        move || sender.send(AppMsg::AppExit),
-        |bar| {
-            let mut menu = MenuBar::default();
-            menu.set_frame(FrameType::NoBox);
-            menu.set_text_size(14);
-
-            menu.add_emit(
-                "Файл/Новый\t",
-                Shortcut::Ctrl | 'n',
-                MenuFlag::Normal,
-                sender,
-                AppMsg::FileNew,
-            );
-            menu.add_emit(
-                "Файл/Открыть...\t",
-                Shortcut::Ctrl | 'o',
-                MenuFlag::Normal,
-                sender,
-                AppMsg::FileOpen,
-            );
-            menu.add_emit(
-                "Файл/Сохранить\t",
-                Shortcut::Ctrl | 's',
-                MenuFlag::Normal,
-                sender,
-                AppMsg::FileSave,
-            );
-            menu.add_emit(
-                "Файл/Сохранить как...\t",
-                Shortcut::Ctrl | Shortcut::Shift | 's',
-                MenuFlag::MenuDivider,
-                sender,
-                AppMsg::FileSaveAs,
-            );
-            menu.add_emit(
-                "Файл/Закрыть вкладку\t",
-                Shortcut::Ctrl | 'w',
-                MenuFlag::MenuDivider,
-                sender,
-                AppMsg::CloseActiveTab,
-            );
-            menu.add_emit(
-                "Файл/Выход\t",
-                Shortcut::Ctrl | 'q',
-                MenuFlag::Normal,
-                sender,
-                AppMsg::AppExit,
-            );
-
-            menu.add_emit(
-                "Правка/Отменить\t",
-                Shortcut::Ctrl | 'z',
-                MenuFlag::Normal,
-                sender,
-                AppMsg::EditUndo,
-            );
-            menu.add_emit(
-                "Правка/Повторить\t",
-                Shortcut::Ctrl | 'y',
-                MenuFlag::MenuDivider,
-                sender,
-                AppMsg::EditRedo,
-            );
-            menu.add_emit(
-                "Правка/Вырезать\t",
-                Shortcut::Ctrl | 'x',
-                MenuFlag::Normal,
-                sender,
-                AppMsg::EditCut,
-            );
-            menu.add_emit(
-                "Правка/Копировать\t",
-                Shortcut::Ctrl | 'c',
-                MenuFlag::Normal,
-                sender,
-                AppMsg::EditCopy,
-            );
-            menu.add_emit(
-                "Правка/Вставить\t",
-                Shortcut::Ctrl | 'v',
-                MenuFlag::Normal,
-                sender,
-                AppMsg::EditPaste,
-            );
-            menu.add_emit(
-                "Правка/Выделить всё\t",
-                Shortcut::Ctrl | 'a',
-                MenuFlag::MenuDivider,
-                sender,
-                AppMsg::EditSelectAll,
-            );
-            menu.add_emit(
-                "Правка/Найти и заменить...\t",
-                Shortcut::Ctrl | 'f',
-                MenuFlag::Normal,
-                sender,
-                AppMsg::ShowSearchPanel,
-            );
-            menu.add_emit(
-                "Правка/Автовыравнивание кода\t",
-                Shortcut::Ctrl | Shortcut::Alt | 'l',
-                MenuFlag::Normal,
-                sender,
-                AppMsg::FormatCode,
-            );
-            menu.add_emit(
-                "Правка/Поставить или снять breakpoint\t",
-                Shortcut::from_key(Key::F5),
-                MenuFlag::Normal,
-                sender,
-                AppMsg::ToggleBreakpointCurrent,
-            );
-
-            menu.add_emit(
-                "Вид/Структура кода\t",
-                Shortcut::Ctrl | 'b',
-                MenuFlag::Normal,
-                sender,
-                AppMsg::ToggleSidebar,
-            );
-            menu.add_emit(
-                "Вид/Нижняя панель\t",
-                Shortcut::Ctrl | 'j',
-                MenuFlag::MenuDivider,
-                sender,
-                AppMsg::ToggleBottomPanel,
-            );
-            menu.add_emit(
-                "Вид/Увеличить шрифт\t",
-                Shortcut::Ctrl | '=',
-                MenuFlag::Normal,
-                sender,
-                AppMsg::ZoomFontDelta(1),
-            );
-            menu.add_emit(
-                "Вид/Уменьшить шрифт\t",
-                Shortcut::Ctrl | '-',
-                MenuFlag::Normal,
-                sender,
-                AppMsg::ZoomFontDelta(-1),
-            );
-            menu.add_emit(
-                "Вид/Сбросить масштаб шрифта\t",
-                Shortcut::Ctrl | '0',
-                MenuFlag::MenuDivider,
-                sender,
-                AppMsg::ZoomFontReset,
-            );
-            menu.add_emit(
-                "Вид/Настройки стилей и шрифтов...\t",
-                Shortcut::Ctrl | Shortcut::Shift | 't',
-                MenuFlag::Normal,
-                sender,
-                AppMsg::OpenStyleDialog,
-            );
-            menu.add_emit(
-                "Вид/Импорт JSON-схемы из файла...\t",
-                Shortcut::None,
-                MenuFlag::MenuDivider,
-                sender,
-                AppMsg::StyleImportFileJson,
-            );
-            for preset in ThemePreset::DARK {
-                menu.add_emit(
-                    &format!("Вид/Тёмные темы/{}\t", preset.display_name()),
-                    Shortcut::None,
-                    MenuFlag::Normal,
-                    sender,
-                    AppMsg::StyleApplyPreset(preset),
-                );
-            }
-            for preset in ThemePreset::LIGHT {
-                menu.add_emit(
-                    &format!("Вид/Светлые темы/{}\t", preset.display_name()),
-                    Shortcut::None,
-                    MenuFlag::Normal,
-                    sender,
-                    AppMsg::StyleApplyPreset(preset),
-                );
-            }
-            for skin in UiSkin::ALL {
-                menu.add_emit(
-                    &format!("Вид/Стиль граней UI/{}\t", skin.display_name()),
-                    Shortcut::None,
-                    MenuFlag::Normal,
-                    sender,
-                    AppMsg::StyleApplySkin(skin),
-                );
-            }
-
-            menu.add_emit(
-                "Сборка/Запустить текущий файл\t",
-                Shortcut::from_key(Key::F9),
-                MenuFlag::Normal,
-                sender,
-                AppMsg::RunCurrent,
-            );
-
-            bar.fixed(&menu, 322);
-            menubar_holder = Some(menu);
-        },
+        AppMsg::RunCurrent,
     );
-    let mut menubar = menubar_holder.expect("MenuBar создан внутри шапки");
-    outer.fixed(&titlebar.bar, TITLEBAR_HEIGHT);
 
-    let sidebar_width = Rc::new(Cell::new(clamp_sidebar_width(
-        initial_layout.sidebar_width,
-        INITIAL_WINDOW_WIDTH,
-    )));
-    let initial_work_height = INITIAL_WINDOW_HEIGHT - TITLEBAR_HEIGHT - 30;
-    let bottom_height = Rc::new(Cell::new(clamp_bottom_height(
-        initial_layout.bottom_height,
-        initial_work_height,
-        BOTTOM_PANEL_INFO_MIN_HEIGHT,
-    )));
-    let bottom_minimum = Rc::new(Cell::new(BOTTOM_PANEL_INFO_MIN_HEIGHT));
+    bar.fixed(&menu, 322);
+    menu
+}
 
-    let mut center_row = Flex::default().with_type(FlexType::Row);
-    center_row.set_pad(0);
+fn build_sidebar_splitter(
+    wind: &Window,
+    center_row: &Flex,
+    sidebar_root: &Flex,
+    sidebar_width: &Rc<Cell<i32>>,
+    live_cfg: &Rc<RefCell<EditorStyleConfig>>,
+    sender: app::Sender<AppMsg>,
+) -> Widget {
+    let sidebar_size = sidebar_root.clone();
+    let drag_w = Rc::clone(sidebar_width);
+    let reset_w = Rc::clone(sidebar_width);
+    let mut center_drag = center_row.clone();
+    let sidebar_drag = sidebar_root.clone();
+    let mut win_drag = wind.clone();
+    let mut center_reset = center_row.clone();
+    let sidebar_reset = sidebar_root.clone();
+    let mut win_reset = wind.clone();
+    create_panel_splitter(
+        wind,
+        SplitterAxis::Vertical,
+        Rc::clone(live_cfg),
+        move || sidebar_size.w(),
+        move |raw_w| {
+            apply_sidebar_drag_resize(
+                raw_w,
+                &drag_w,
+                &mut center_drag,
+                &sidebar_drag,
+                &mut win_drag,
+                sender,
+            );
+        },
+        move || {
+            reset_w.set(SIDEBAR_WIDTH);
+            let width = clamp_sidebar_width(SIDEBAR_WIDTH, center_reset.w());
+            center_reset.fixed(&sidebar_reset, width);
+            center_reset.layout();
+            win_reset.redraw();
+        },
+    )
+}
 
-    let mut sidebar = CodeSidebar::new(&style_config, sender);
-    center_row.fixed(&sidebar.root, sidebar_width.get());
+fn apply_sidebar_drag_resize(
+    raw_w: i32,
+    drag_w: &Cell<i32>,
+    center_drag: &mut Flex,
+    sidebar_drag: &Flex,
+    win_drag: &mut Window,
+    sender: app::Sender<AppMsg>,
+) {
+    if raw_w < 75 {
+        sender.send(AppMsg::ToggleSidebar);
+        return;
+    }
+    let clamped = clamp_sidebar_width(raw_w, center_drag.w());
+    if clamped != sidebar_drag.w() {
+        drag_w.set(clamped);
+        center_drag.fixed(sidebar_drag, clamped);
+        center_drag.layout();
+        win_drag.redraw();
+    }
+}
 
-    // Интерактивный вертикальный разделитель `↔` для изменения ширины панели «Структура кода»
-    let mut sidebar_splitter = {
-        let sidebar_size = sidebar.root.clone();
-        let drag_w = Rc::clone(&sidebar_width);
-        let reset_w = Rc::clone(&sidebar_width);
-        let mut center_drag = center_row.clone();
-        let sidebar_drag = sidebar.root.clone();
-        let mut win_drag = wind.clone();
-        let mut center_reset = center_row.clone();
-        let sidebar_reset = sidebar.root.clone();
-        let mut win_reset = wind.clone();
-        create_panel_splitter(
-            &wind,
-            SplitterAxis::Vertical,
-            Rc::clone(&live_cfg),
-            move || sidebar_size.w(),
-            move |raw_w| {
-                if raw_w < 75 {
-                    sender.send(AppMsg::ToggleSidebar);
-                    return;
-                }
-                let clamped = clamp_sidebar_width(raw_w, center_drag.w());
-                if clamped != sidebar_drag.w() {
-                    drag_w.set(clamped);
-                    center_drag.fixed(&sidebar_drag, clamped);
-                    center_drag.layout();
-                    win_drag.redraw();
-                }
-            },
-            move || {
-                reset_w.set(SIDEBAR_WIDTH);
-                let width = clamp_sidebar_width(SIDEBAR_WIDTH, center_reset.w());
-                center_reset.fixed(&sidebar_reset, width);
-                center_reset.layout();
-                win_reset.redraw();
-            },
-        )
-    };
-    center_row.fixed(&sidebar_splitter, PANEL_SPLITTER_THICKNESS);
-
-    let mut work_area = Flex::default().with_type(FlexType::Column);
-    work_area.set_pad(0);
-
-    // 1. Современная полоса вкладок с кнопкой закрытия `×` на каждой вкладке и кнопкой `+`
-    let tab_bar = IdeTabBar::new(&style_config, sender);
+fn build_editor_tabs_host(
+    work_area: &mut Flex,
+    style_config: &EditorStyleConfig,
+    sender: app::Sender<AppMsg>,
+) -> EditorTabsHost {
+    let tab_bar = IdeTabBar::new(style_config, sender);
     work_area.fixed(&tab_bar.widget, IDE_TAB_BAR_HEIGHT);
 
-    // 2. Стек вкладок редактора (без устаревшей шапки `Fl_Tabs`)
     let mut editor_stack = Group::default();
     editor_stack.set_frame(FrameType::FlatBox);
     editor_stack.end();
-    editor_stack.resize_callback(|grp, x, y, w, h| {
-        for child in grp.clone().into_iter() {
-            if let Some(mut group) = child.as_group() {
-                group.resize(x, y, w, h.max(10));
-            }
-        }
-    });
-    let mut tabs = EditorTabsHost {
+    editor_stack.resize_callback(resize_editor_stack_children);
+
+    EditorTabsHost {
         bar: tab_bar,
         stack: editor_stack,
-    };
+    }
+}
 
-    // 3. Интерактивный горизонтальный разделитель `↕` для изменения высоты нижней консоли / поиска
-    let bottom_root_slot: Rc<RefCell<Option<Flex>>> = Rc::new(RefCell::new(None));
-    let bottom_splitter = {
-        let slot_size = Rc::clone(&bottom_root_slot);
-        let drag_h = Rc::clone(&bottom_height);
-        let reset_h = Rc::clone(&bottom_height);
-        let min_drag = Rc::clone(&bottom_minimum);
-        let min_reset = Rc::clone(&bottom_minimum);
-        let slot_drag = Rc::clone(&bottom_root_slot);
-        let slot_reset = Rc::clone(&bottom_root_slot);
-        let mut work_drag = work_area.clone();
-        let mut win_drag = wind.clone();
-        let mut work_reset = work_area.clone();
-        let mut win_reset = wind.clone();
-        create_panel_splitter(
-            &wind,
-            SplitterAxis::Horizontal,
-            Rc::clone(&live_cfg),
-            move || slot_size.borrow().as_ref().map_or(0, WidgetExt::h),
-            move |raw_h| {
-                if raw_h < 65 {
-                    sender.send(AppMsg::HideBottomPanel);
-                    return;
-                }
-                let clamped = clamp_bottom_height(raw_h, work_drag.h(), min_drag.get());
-                if let Some(bottom_root) = slot_drag.borrow().as_ref()
-                    && clamped != bottom_root.h()
-                {
-                    drag_h.set(clamped);
-                    work_drag.fixed(bottom_root, clamped);
-                    work_drag.layout();
-                    win_drag.redraw();
-                }
-            },
-            move || {
-                if let Some(bottom_root) = slot_reset.borrow().as_ref() {
-                    reset_h.set(BOTTOM_PANEL_HEIGHT);
-                    let height =
-                        clamp_bottom_height(BOTTOM_PANEL_HEIGHT, work_reset.h(), min_reset.get());
-                    work_reset.fixed(bottom_root, height);
-                    work_reset.layout();
-                    win_reset.redraw();
-                }
-            },
-        )
-    };
-    work_area.fixed(&bottom_splitter, PANEL_SPLITTER_THICKNESS);
+fn resize_editor_stack_children(grp: &mut Group, x: i32, y: i32, w: i32, h: i32) {
+    let clamped_h = h.max(10);
+    for child in grp.clone().into_iter() {
+        if let Some(mut group) = child.as_group() {
+            group.resize(x, y, w, clamped_h);
+        }
+    }
+}
 
-    let mut bottom_panel = BottomPanel::new(&style_config, sender);
-    *bottom_root_slot.borrow_mut() = Some(bottom_panel.root.clone());
-    work_area.fixed(&bottom_panel.root, bottom_height.get());
-    work_area.end();
-    center_row.end();
+fn build_bottom_splitter(
+    wind: &Window,
+    work_area: &Flex,
+    bottom_root_slot: &Rc<RefCell<Option<Flex>>>,
+    heights: (&Rc<Cell<i32>>, &Rc<Cell<i32>>),
+    live_cfg: &Rc<RefCell<EditorStyleConfig>>,
+    sender: app::Sender<AppMsg>,
+) -> Widget {
+    let (bottom_height, bottom_minimum) = heights;
+    let slot_size = Rc::clone(bottom_root_slot);
+    let drag_h = Rc::clone(bottom_height);
+    let reset_h = Rc::clone(bottom_height);
+    let min_drag = Rc::clone(bottom_minimum);
+    let min_reset = Rc::clone(bottom_minimum);
+    let slot_drag = Rc::clone(bottom_root_slot);
+    let slot_reset = Rc::clone(bottom_root_slot);
+    let mut work_drag = work_area.clone();
+    let mut win_drag = wind.clone();
+    let mut work_reset = work_area.clone();
+    let mut win_reset = wind.clone();
+    create_panel_splitter(
+        wind,
+        SplitterAxis::Horizontal,
+        Rc::clone(live_cfg),
+        move || slot_size.borrow().as_ref().map_or(0, WidgetExt::h),
+        move |raw_h| {
+            apply_bottom_drag_resize(
+                raw_h,
+                (&drag_h, &min_drag),
+                &slot_drag,
+                &mut work_drag,
+                &mut win_drag,
+                sender,
+            );
+        },
+        move || {
+            reset_bottom_splitter_size(
+                &reset_h,
+                &min_reset,
+                &slot_reset,
+                &mut work_reset,
+                &mut win_reset,
+            );
+        },
+    )
+}
 
-    let mut bottom_dock = BottomDock {
-        splitter: bottom_splitter,
-        height: Rc::clone(&bottom_height),
-    };
+fn apply_bottom_drag_resize(
+    raw_h: i32,
+    heights: (&Cell<i32>, &Cell<i32>),
+    slot_drag: &RefCell<Option<Flex>>,
+    work_drag: &mut Flex,
+    win_drag: &mut Window,
+    sender: app::Sender<AppMsg>,
+) {
+    if raw_h < 65 {
+        sender.send(AppMsg::HideBottomPanel);
+        return;
+    }
+    let (drag_h, min_drag) = heights;
+    let clamped = clamp_bottom_height(raw_h, work_drag.h(), min_drag.get());
+    if let Some(bottom_root) = slot_drag.borrow().as_ref()
+        && clamped != bottom_root.h()
+    {
+        drag_h.set(clamped);
+        work_drag.fixed(bottom_root, clamped);
+        work_drag.layout();
+        win_drag.redraw();
+    }
+}
 
+fn reset_bottom_splitter_size(
+    reset_h: &Cell<i32>,
+    min_reset: &Cell<i32>,
+    slot_reset: &RefCell<Option<Flex>>,
+    work_reset: &mut Flex,
+    win_reset: &mut Window,
+) {
+    if let Some(bottom_root) = slot_reset.borrow().as_ref() {
+        reset_h.set(BOTTOM_PANEL_HEIGHT);
+        let height = clamp_bottom_height(BOTTOM_PANEL_HEIGHT, work_reset.h(), min_reset.get());
+        work_reset.fixed(bottom_root, height);
+        work_reset.layout();
+        win_reset.redraw();
+    }
+}
+
+struct StatusBarBundle {
+    row: Flex,
+    label: Frame,
+    corner: StatusCornerWidgets,
+    grip_color: Rc<RefCell<(u8, u8, u8)>>,
+}
+
+fn build_status_bar_row(
+    wind: &Window,
+    style_config: &EditorStyleConfig,
+    sender: app::Sender<AppMsg>,
+) -> StatusBarBundle {
     let mut status_row = Flex::default().with_type(FlexType::Row);
     status_row.set_frame(FrameType::NoBox);
     status_row.set_margins(8, 2, 2, 2);
@@ -570,90 +598,68 @@ fn main() {
     language_label.set_label_size(11);
     status_row.fixed(&language_label, 108);
 
-    let mut status_console_btn = Button::default().with_label("Вывод");
-    status_console_btn.set_label_size(11);
-    status_console_btn.set_tooltip("Открыть или скрыть вывод программы");
-    status_console_btn.emit(sender, AppMsg::ToggleTerminalCorner);
-    status_row.fixed(&status_console_btn, 126);
+    let mut console_btn = Button::default().with_label("Вывод");
+    console_btn.set_label_size(11);
+    console_btn.set_tooltip("Открыть или скрыть вывод программы");
+    console_btn.emit(sender, AppMsg::ToggleTerminalCorner);
+    status_row.fixed(&console_btn, 126);
 
     let (resize_grip, grip_color) =
-        create_resize_grip(&wind, &style_config, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+        create_resize_grip(wind, style_config, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
     status_row.fixed(&resize_grip, 18);
     status_row.end();
-    outer.fixed(&status_row, 28);
 
-    let mut status_corner = StatusCornerWidgets {
-        language_label,
-        console_btn: status_console_btn,
-    };
+    StatusBarBundle {
+        row: status_row,
+        label: status_bar,
+        corner: StatusCornerWidgets {
+            language_label,
+            console_btn,
+        },
+        grip_color,
+    }
+}
 
-    outer.end();
-    wind.end();
-    outer.layout();
-    set_sidebar_visible(
-        &mut center_row,
-        &mut sidebar,
-        &mut sidebar_splitter,
-        sidebar_width.get(),
-        sidebar_visible,
+fn draw_status_row_bar(row: &mut Flex, cfg: &EditorStyleConfig) {
+    let chrome = cfg.chrome_palette();
+    draw_glass_bar_background(
+        row.x(),
+        row.y(),
+        row.w(),
+        row.h(),
+        chrome.panel_bg,
+        chrome.is_dark,
+        cfg.ui_skin,
+        false,
     );
-    bottom_panel.show_info_mode();
-    set_bottom_visible(&mut work_area, &mut bottom_panel, &mut bottom_dock, false);
+    for index in 0..row.children() {
+        if let Some(mut child) = row.child(index) {
+            row.draw_child(&mut child);
+        }
+    }
+}
 
+fn wire_window_callbacks(
+    wind: &mut Window,
+    status_row: &mut Flex,
+    live_cfg: &Rc<RefCell<EditorStyleConfig>>,
+    sender: app::Sender<AppMsg>,
+) {
     {
-        let config = Rc::clone(&live_cfg);
-        status_row.draw(move |row| {
-            let cfg = config.borrow();
-            let chrome = cfg.chrome_palette();
-            draw_glass_bar_background(
-                row.x(),
-                row.y(),
-                row.w(),
-                row.h(),
-                chrome.panel_bg,
-                chrome.is_dark,
-                cfg.ui_skin,
-                false,
-            );
-            for index in 0..row.children() {
-                if let Some(mut child) = row.child(index) {
-                    row.draw_child(&mut child);
-                }
-            }
-        });
+        let config = Rc::clone(live_cfg);
+        status_row.draw(move |row| draw_status_row_bar(row, &config.borrow()));
     }
     {
-        let config = Rc::clone(&live_cfg);
+        let config = Rc::clone(live_cfg);
         wind.draw(move |window| {
             window.draw_children();
-            let cfg = config.borrow();
-            draw_frameless_window_border(window.w(), window.h(), &cfg);
+            draw_frameless_window_border(window.w(), window.h(), &config.borrow());
         });
     }
-
-    let mut style_dialog = StyleDialog::new(&style_config, sender);
-    {
-        let mut chrome = MainChromeWidgets {
-            wind: &mut wind,
-            titlebar: &mut titlebar,
-            menubar: &mut menubar,
-            tabs: &mut tabs,
-            sidebar: &mut sidebar,
-            bottom_panel: &mut bottom_panel,
-            status_row: &mut status_row,
-            status_bar: &mut status_bar,
-            status_corner: &mut status_corner,
-            grip_color: &grip_color,
-            live_cfg: &live_cfg,
-        };
-        apply_main_chrome_theme(&style_config, &mut chrome);
-    }
-
     {
         let last_win_size = Cell::new((INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT));
         wind.resize_callback(move |_win, _x, _y, w, h| {
-            if last_win_size.get() != (w, h) {
-                last_win_size.set((w, h));
+            if last_win_size.replace((w, h)) != (w, h) {
                 sender.send(AppMsg::WindowResized);
             }
         });
@@ -663,1073 +669,1143 @@ fn main() {
             sender.send(AppMsg::AppExit);
         }
     });
-    wind.show();
-    configure_frameless_os_window(&wind, true);
+}
 
-    spawn_empty_tab(
-        &mut workspace,
-        &mut tabs,
-        &mut tabs_ui,
-        &style_config,
-        sender,
-    );
-    for arg in std::env::args_os().skip(1) {
-        let candidate = PathBuf::from(arg);
-        if let Err(error) = open_document_path(
-            &mut workspace,
-            &mut tabs,
-            &mut tabs_ui,
+impl IdeApp {
+    fn new(sender: app::Sender<AppMsg>) -> Self {
+        let highlighter_sender = sender;
+        let highlighter = BackgroundHighlighter::new(move || {
+            highlighter_sender.send(AppMsg::HighlightReady);
+        });
+        let runner_sender = sender;
+        let runner = BackgroundRunner::new(move || {
+            runner_sender.send(AppMsg::RunnerReady);
+        });
+
+        let style_config = EditorStyleConfig::load_or_default(DEFAULT_CONFIG_FILENAME);
+        apply_global_fltk_theme(&style_config);
+        let live_cfg = Rc::new(RefCell::new(style_config.clone()));
+        let initial_layout = EditorLayout::load(Path::new(LAYOUT_CONFIG_FILENAME));
+
+        let mut wind = Window::default()
+            .with_size(INITIAL_WINDOW_WIDTH, INITIAL_WINDOW_HEIGHT)
+            .with_label("Rust Text Editor")
+            .center_screen();
+        wind.set_border(false);
+        wind.make_resizable(true);
+        wind.size_range(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, 0, 0);
+
+        let mut outer = Flex::default_fill().with_type(FlexType::Column);
+        outer.set_margins(1, 1, 1, 1);
+        outer.set_pad(0);
+
+        let mut menubar_holder: Option<MenuBar> = None;
+        let titlebar = CustomTitleBar::new_ide_header(
+            &wind,
             &style_config,
-            &highlighter,
             sender,
-            candidate,
-        ) {
-            bottom_panel.report_error(&error);
-        }
-    }
-    if bottom_panel.take_error_reveal_request() {
-        show_bottom_panel(
-            &mut work_area,
-            &mut bottom_panel,
-            &mut bottom_dock,
-            &mut bottom_visible,
+            move || sender.send(AppMsg::AppExit),
+            |bar| menubar_holder = Some(build_ide_menubar(bar, sender)),
+        );
+        let menubar = menubar_holder.expect("MenuBar создан внутри шапки");
+        outer.fixed(&titlebar.bar, TITLEBAR_HEIGHT);
+
+        let sidebar_width = Rc::new(Cell::new(clamp_sidebar_width(
+            initial_layout.sidebar_width,
+            INITIAL_WINDOW_WIDTH,
+        )));
+        let initial_work_height = INITIAL_WINDOW_HEIGHT - TITLEBAR_HEIGHT - 30;
+        let bottom_height = Rc::new(Cell::new(clamp_bottom_height(
+            initial_layout.bottom_height,
+            initial_work_height,
+            BOTTOM_PANEL_INFO_MIN_HEIGHT,
+        )));
+        let bottom_minimum = Rc::new(Cell::new(BOTTOM_PANEL_INFO_MIN_HEIGHT));
+
+        let mut center_row = Flex::default().with_type(FlexType::Row);
+        center_row.set_pad(0);
+
+        let mut sidebar = CodeSidebar::new(&style_config, sender);
+        center_row.fixed(&sidebar.root, sidebar_width.get());
+
+        let mut sidebar_splitter = build_sidebar_splitter(
+            &wind,
+            &center_row,
+            &sidebar.root,
+            &sidebar_width,
+            &live_cfg,
+            sender,
+        );
+        center_row.fixed(&sidebar_splitter, PANEL_SPLITTER_THICKNESS);
+
+        let mut work_area = Flex::default().with_type(FlexType::Column);
+        work_area.set_pad(0);
+        let tabs = build_editor_tabs_host(&mut work_area, &style_config, sender);
+
+        let bottom_root_slot: Rc<RefCell<Option<Flex>>> = Rc::new(RefCell::new(None));
+        let bottom_splitter = build_bottom_splitter(
+            &wind,
+            &work_area,
+            &bottom_root_slot,
+            (&bottom_height, &bottom_minimum),
+            &live_cfg,
+            sender,
+        );
+        work_area.fixed(&bottom_splitter, PANEL_SPLITTER_THICKNESS);
+
+        let mut bottom_panel = BottomPanel::new(&style_config, sender);
+        *bottom_root_slot.borrow_mut() = Some(bottom_panel.root.clone());
+        work_area.fixed(&bottom_panel.root, bottom_height.get());
+        work_area.end();
+        center_row.end();
+
+        let mut bottom_dock = BottomDock {
+            splitter: bottom_splitter,
+            height: Rc::clone(&bottom_height),
+        };
+
+        let StatusBarBundle {
+            row: mut status_row,
+            label: status_bar,
+            corner: status_corner,
+            grip_color,
+        } = build_status_bar_row(&wind, &style_config, sender);
+        outer.fixed(&status_row, 28);
+        outer.end();
+        wind.end();
+        outer.layout();
+
+        let sidebar_visible = initial_layout.sidebar_visible;
+        set_sidebar_visible(
+            &mut center_row,
+            &mut sidebar,
+            &mut sidebar_splitter,
+            sidebar_width.get(),
+            sidebar_visible,
         );
         bottom_panel.show_info_mode();
+        set_bottom_visible(&mut work_area, &mut bottom_panel, &mut bottom_dock, false);
+        wire_window_callbacks(&mut wind, &mut status_row, &live_cfg, sender);
+
+        let style_dialog = StyleDialog::new(&style_config, sender);
+        let mut ide = Self {
+            sender,
+            highlighter,
+            runner,
+            style_config,
+            live_cfg,
+            workspace: Workspace::new(),
+            tabs_ui: Vec::new(),
+            build_states: HashMap::new(),
+            running_doc_id: None,
+            defer_run_error_reveal: false,
+            initial_layout,
+            sidebar_visible,
+            bottom_visible: false,
+            console_doc_id: None,
+            last_symbol_state: None,
+            sidebar_width,
+            bottom_minimum,
+            wind,
+            titlebar,
+            menubar,
+            center_row,
+            sidebar,
+            sidebar_splitter,
+            work_area,
+            tabs,
+            bottom_dock,
+            bottom_panel,
+            status_row,
+            status_bar,
+            status_corner,
+            grip_color,
+            style_dialog,
+        };
+        ide.apply_chrome_theme_only();
+        ide.wind.show();
+        configure_frameless_os_window(&ide.wind, true);
+        ide
     }
-    let mut console_doc_id = workspace.active_doc().map(|doc| doc.id);
-    let mut last_symbol_state: Option<(usize, u64)> = None;
-    refresh_workspace_ui(
-        &workspace,
-        &tabs_ui,
-        &mut tabs,
-        &style_config,
-        sidebar_visible,
-        bottom_visible,
-        &mut wind,
-        &mut titlebar,
-        &mut status_row,
-        &mut status_bar,
-        &mut status_corner,
-        &mut sidebar,
-        &mut bottom_panel,
-        &mut last_symbol_state,
-    );
 
-    while app.wait() {
-        let mut handled_any = false;
-        let mut should_quit = false;
+    fn apply_chrome_theme_only(&mut self) {
+        let mut chrome = MainChromeWidgets {
+            wind: &mut self.wind,
+            titlebar: &mut self.titlebar,
+            menubar: &mut self.menubar,
+            tabs: &mut self.tabs,
+            sidebar: &mut self.sidebar,
+            bottom_panel: &mut self.bottom_panel,
+            status_row: &mut self.status_row,
+            status_bar: &mut self.status_bar,
+            status_corner: &mut self.status_corner,
+            grip_color: &self.grip_color,
+            live_cfg: &self.live_cfg,
+        };
+        apply_main_chrome_theme(&self.style_config, &mut chrome);
+    }
 
-        while let Some(message) = receiver.recv() {
-            handled_any = true;
-            invalidate_stale_search(&workspace, &mut tabs_ui, &mut bottom_panel);
-            match message {
-                AppMsg::FileNew => {
-                    spawn_empty_tab(
-                        &mut workspace,
-                        &mut tabs,
-                        &mut tabs_ui,
-                        &style_config,
-                        sender,
-                    );
-                }
-                AppMsg::FileOpen => {
-                    if let Err(error) = handle_file_open(
-                        &mut workspace,
-                        &mut tabs,
-                        &mut tabs_ui,
-                        &style_config,
-                        &highlighter,
-                        sender,
-                    ) {
-                        show_bottom_panel(
-                            &mut work_area,
-                            &mut bottom_panel,
-                            &mut bottom_dock,
-                            &mut bottom_visible,
-                        );
-                        bottom_panel.report_error(&error);
-                    }
-                }
-                AppMsg::FileSave | AppMsg::FileSaveAs => {
-                    if let Some(doc_id) = workspace.active_doc().map(|doc| doc.id) {
-                        let force_save_as = matches!(message, AppMsg::FileSaveAs);
-                        if let Err(error) = save_doc_with_ui(
-                            &mut workspace,
-                            &mut tabs,
-                            &mut tabs_ui,
-                            doc_id,
-                            force_save_as,
-                        ) {
-                            show_bottom_panel(
-                                &mut work_area,
-                                &mut bottom_panel,
-                                &mut bottom_dock,
-                                &mut bottom_visible,
-                            );
-                            bottom_panel.report_error(&error);
-                        } else {
-                            // Смена расширения при «Сохранить как...» может сменить язык в панели структуры
-                            last_symbol_state = None;
-                        }
-                    }
-                }
-                AppMsg::ActivateTab(doc_id) => {
-                    if workspace.get(doc_id).is_some() {
-                        if let Some(prev_id) = workspace.active_doc().map(|doc| doc.id)
-                            && let Some(prev_pos) = tabs_ui
-                                .iter()
-                                .find(|t| t.doc_id == prev_id)
-                                .map(|t| t.editor.insert_position())
-                            && let Some(prev_doc) = workspace.get_mut(prev_id)
-                        {
-                            prev_doc.cursor_pos = prev_pos;
-                        }
-                        workspace.set_active(doc_id);
-                        activate_tab_ui(&mut tabs, &mut tabs_ui, doc_id);
-                        if let Some(tab) = tabs_ui.iter_mut().find(|t| t.doc_id == doc_id) {
-                            if let Some(cursor) = workspace.get(doc_id).map(|doc| doc.cursor_pos) {
-                                tab.editor.set_insert_position(cursor);
-                            }
-                            tab.refresh_cursor_decorations();
-                        }
-                    }
-                }
-                AppMsg::WindowResized => {
-                    if sidebar_visible {
-                        let clamped_w = clamp_sidebar_width(sidebar_width.get(), center_row.w());
-                        if clamped_w != sidebar.root.w() {
-                            center_row.fixed(&sidebar.root, clamped_w);
-                            center_row.layout();
-                        }
-                    }
-                }
-                AppMsg::TabSwitched => {
-                    if let Some(doc_id) = workspace.active_doc().map(|doc| doc.id) {
-                        activate_tab_ui(&mut tabs, &mut tabs_ui, doc_id);
-                    }
-                }
-                AppMsg::CursorMoved(doc_id) => {
-                    if let Some(tab) = tabs_ui.iter_mut().find(|tab| tab.doc_id == doc_id) {
-                        let cursor = tab.editor.insert_position();
-                        if let Some(doc) = workspace.get_mut(doc_id) {
-                            doc.cursor_pos = cursor;
-                        }
-                        tab.refresh_cursor_decorations();
-                    }
-                }
-                AppMsg::BufferChanged(doc_id) => {
-                    process_buffer_change(doc_id, None, &mut workspace, &mut tabs_ui, &highlighter);
-                    tabs.redraw();
-                }
-                AppMsg::BufferEdited(doc_id, command) => {
-                    process_buffer_change(
-                        doc_id,
-                        Some(command),
-                        &mut workspace,
-                        &mut tabs_ui,
-                        &highlighter,
-                    );
-                    tabs.redraw();
-                }
-                AppMsg::HighlightReady => {
-                    while let Some(response) = highlighter.try_recv() {
-                        let current = workspace
-                            .get(response.doc_id)
-                            .is_some_and(|doc| doc.revision == response.revision);
-                        if current
-                            && let Some(tab) =
-                                tabs_ui.iter_mut().find(|tab| tab.doc_id == response.doc_id)
-                            && tab.buffer.length() as usize == response.style_string.len()
-                        {
-                            tab.apply_highlight_string(&response.style_string);
-                        }
-                    }
-                }
-                AppMsg::EditUndo | AppMsg::EditRedo => {
-                    if let Some(doc_id) = workspace.active_doc().map(|doc| doc.id) {
-                        let redo = matches!(message, AppMsg::EditRedo);
-                        if let Err(error) =
-                            replay_history(doc_id, redo, &mut workspace, &mut tabs_ui, &highlighter)
-                        {
-                            bottom_panel.report_error(&error);
-                        }
-                        tabs.redraw();
-                    }
-                }
-                AppMsg::EditCut | AppMsg::EditCopy | AppMsg::EditPaste => {
-                    if let Some(tab) = active_tab_mut(&workspace, &mut tabs_ui) {
-                        match message {
-                            AppMsg::EditCut => tab.editor.cut(),
-                            AppMsg::EditCopy => tab.editor.copy(),
-                            AppMsg::EditPaste => tab.editor.paste(),
-                            _ => {}
-                        }
-                    }
-                }
-                AppMsg::EditSelectAll => {
-                    if let Some(tab) = active_tab_mut(&workspace, &mut tabs_ui) {
-                        tab.buffer.select(0, tab.buffer.length());
-                        let _ = tab.editor.take_focus();
-                    }
-                }
-                AppMsg::FormatCode => {
-                    if let Some(doc_id) = workspace.active_doc().map(|doc| doc.id) {
-                        let (source, lang) = workspace
-                            .get(doc_id)
-                            .map(|doc| {
-                                let lang = SourceLanguage::from_path_and_text(
-                                    doc.file_path.as_deref(),
-                                    &doc.current_content,
-                                );
-                                (doc.current_content.clone(), lang)
-                            })
-                            .unwrap_or_else(|| (String::new(), SourceLanguage::Rust));
-                        let formatted = match lang {
-                            SourceLanguage::Rust => format_rust_code(&source),
-                            SourceLanguage::Python => format_python_code(&source),
-                            SourceLanguage::C | SourceLanguage::Cpp | SourceLanguage::PlainText => {
-                                fltk::dialog::message_default(
-                                    "Автоформатирование доступно только для Rust и Python.",
-                                );
-                                continue;
-                            }
-                        };
-                        let cursor = workspace.get(doc_id).map(|doc| doc.cursor_pos).unwrap_or(0);
-                        if let Err(error) = apply_atomic_text_change(
-                            doc_id,
-                            formatted,
-                            cursor,
-                            &mut workspace,
-                            &mut tabs_ui,
-                            &highlighter,
-                        ) {
-                            bottom_panel.report_error(&error);
-                        } else {
-                            bottom_panel.append_log("Код автоматически выровнен.", None);
-                        }
-                        tabs.redraw();
-                    }
-                }
-                AppMsg::ToggleBreakpointCurrent => {
-                    if let Some(doc_id) = workspace.active_doc().map(|doc| doc.id)
-                        && let Some(line) = tabs_ui
-                            .iter()
-                            .find(|tab| tab.doc_id == doc_id)
-                            .map(EditorTab::current_line)
-                    {
-                        toggle_breakpoint(doc_id, line, &mut workspace, &mut tabs_ui);
-                    }
-                }
-                AppMsg::ToggleBreakpoint(doc_id, line) => {
-                    toggle_breakpoint(doc_id, line, &mut workspace, &mut tabs_ui);
-                }
-                AppMsg::ToggleSidebar => {
-                    sidebar_visible = !sidebar_visible;
-                    set_sidebar_visible(
-                        &mut center_row,
-                        &mut sidebar,
-                        &mut sidebar_splitter,
-                        sidebar_width.get(),
-                        sidebar_visible,
-                    );
-                }
-                AppMsg::ToggleBottomPanel => {
-                    bottom_visible = !bottom_visible;
-                    if !bottom_visible {
-                        defer_run_error_reveal = true;
-                    }
-                    set_bottom_visible(
-                        &mut work_area,
-                        &mut bottom_panel,
-                        &mut bottom_dock,
-                        bottom_visible,
-                    );
-                }
-                AppMsg::ToggleTerminalCorner => {
-                    if !bottom_visible {
-                        show_bottom_panel(
-                            &mut work_area,
-                            &mut bottom_panel,
-                            &mut bottom_dock,
-                            &mut bottom_visible,
-                        );
-                        bottom_panel.show_info_mode();
-                    } else if !bottom_panel.is_info_mode() {
-                        bottom_panel.show_info_mode();
-                    } else {
-                        bottom_visible = false;
-                        defer_run_error_reveal = true;
-                        set_bottom_visible(
-                            &mut work_area,
-                            &mut bottom_panel,
-                            &mut bottom_dock,
-                            false,
-                        );
-                    }
-                }
-                AppMsg::HideBottomPanel => {
-                    bottom_visible = false;
-                    defer_run_error_reveal = true;
-                    set_bottom_visible(&mut work_area, &mut bottom_panel, &mut bottom_dock, false);
-                }
-                AppMsg::ShowSearchPanel => {
-                    show_bottom_panel(
-                        &mut work_area,
-                        &mut bottom_panel,
-                        &mut bottom_dock,
-                        &mut bottom_visible,
-                    );
-                    bottom_panel.show_search_mode();
-                }
-                AppMsg::ShowInfoPanel => {
-                    show_bottom_panel(
-                        &mut work_area,
-                        &mut bottom_panel,
-                        &mut bottom_dock,
-                        &mut bottom_visible,
-                    );
-                    bottom_panel.show_info_mode();
-                }
-                AppMsg::SidebarSymbolChosen => {
-                    if let Some(symbol) = sidebar.selected_symbol()
-                        && let Some(tab) = active_tab_mut(&workspace, &mut tabs_ui)
-                    {
-                        tab.goto_line(symbol.line, 1);
-                    }
-                }
-                AppMsg::SearchFind => {
-                    execute_search(&workspace, &mut tabs_ui, &mut bottom_panel);
-                }
-                AppMsg::SearchQueryChanged => {} // Устаревшие результаты уже очищены перед обработкой события.
-                AppMsg::SearchNext => {
-                    if bottom_panel.search_match_count() == 0 {
-                        execute_search(&workspace, &mut tabs_ui, &mut bottom_panel);
-                    }
-                    if let Some(found) = bottom_panel.next_search_match() {
-                        goto_search_match(&workspace, &mut tabs_ui, &found);
-                    }
-                }
-                AppMsg::SearchResultChosen => {
-                    if let Some(found) = bottom_panel.selected_search_match() {
-                        goto_search_match(&workspace, &mut tabs_ui, &found);
-                    }
-                }
-                AppMsg::SearchReplace | AppMsg::SearchReplaceAll => {
-                    let prefer_replace_all = matches!(message, AppMsg::SearchReplaceAll);
-                    if bottom_panel.search_match_count() == 0 {
-                        execute_search(&workspace, &mut tabs_ui, &mut bottom_panel);
-                    }
-                    handle_replace_request(
-                        prefer_replace_all,
-                        &style_config,
-                        &mut workspace,
-                        &mut tabs_ui,
-                        &highlighter,
-                        &mut bottom_panel,
-                    );
-                    tabs.redraw();
-                }
-                AppMsg::BreakpointItemChosen => {
-                    if let Some(line) = bottom_panel.selected_breakpoint_line()
-                        && let Some(tab) = active_tab_mut(&workspace, &mut tabs_ui)
-                    {
-                        tab.goto_line(line, 1);
-                    }
-                }
-                AppMsg::ConsoleItemChosen => {
-                    if let Some(target) = bottom_panel.selected_console_target()
-                        && let Err(error) = navigate_to_target(
-                            target,
-                            &mut workspace,
-                            &mut tabs,
-                            &mut tabs_ui,
-                            &style_config,
-                            &highlighter,
-                            sender,
-                        )
-                    {
-                        bottom_panel.report_error(&error);
-                    }
-                }
-                AppMsg::RunCurrent => {
-                    if running_doc_id.is_some() {
-                        continue;
-                    }
-                    let Some(doc_id) = workspace.active_doc().map(|doc| doc.id) else {
-                        continue;
-                    };
-                    let must_save = workspace
-                        .get(doc_id)
-                        .is_some_and(|doc| doc.file_path.is_none() || doc.is_dirty);
-                    let can_run = if must_save {
-                        match save_doc_with_ui(
-                            &mut workspace,
-                            &mut tabs,
-                            &mut tabs_ui,
-                            doc_id,
-                            false,
-                        ) {
-                            Ok(saved) => saved,
-                            Err(error) => {
-                                show_bottom_panel(
-                                    &mut work_area,
-                                    &mut bottom_panel,
-                                    &mut bottom_dock,
-                                    &mut bottom_visible,
-                                );
-                                bottom_panel.report_error(&error);
-                                false
-                            }
-                        }
-                    } else {
-                        true
-                    };
+    fn apply_styles(&mut self) {
+        let mut chrome = MainChromeWidgets {
+            wind: &mut self.wind,
+            titlebar: &mut self.titlebar,
+            menubar: &mut self.menubar,
+            tabs: &mut self.tabs,
+            sidebar: &mut self.sidebar,
+            bottom_panel: &mut self.bottom_panel,
+            status_row: &mut self.status_row,
+            status_bar: &mut self.status_bar,
+            status_corner: &mut self.status_corner,
+            grip_color: &self.grip_color,
+            live_cfg: &self.live_cfg,
+        };
+        apply_and_persist_styles(
+            &self.style_config,
+            &mut chrome,
+            &mut self.tabs_ui,
+            &mut self.style_dialog,
+        );
+    }
 
-                    if can_run
-                        && let Some(path) =
-                            workspace.get(doc_id).and_then(|doc| doc.file_path.clone())
-                    {
-                        defer_run_error_reveal = false;
-                        build_states.insert(doc_id, BuildState::Running(path.clone()));
-                        match runner.submit(RunRequest {
-                            doc_id,
-                            file_path: path,
-                        }) {
-                            Ok(()) => running_doc_id = Some(doc_id),
-                            Err(error) => {
-                                build_states.insert(doc_id, BuildState::Failed(error));
-                                if !bottom_visible {
-                                    show_bottom_panel(
-                                        &mut work_area,
-                                        &mut bottom_panel,
-                                        &mut bottom_dock,
-                                        &mut bottom_visible,
-                                    );
-                                    bottom_panel.show_info_mode();
-                                }
-                            }
-                        }
-                        console_doc_id = Some(doc_id);
-                        display_build_state(doc_id, &build_states, &mut bottom_panel);
-                    }
-                }
-                AppMsg::RunnerReady => {
-                    while let Some(response) = runner.try_recv() {
-                        let doc_id = response.doc_id;
-                        if running_doc_id == Some(doc_id) {
-                            running_doc_id = None;
-                        }
-                        if workspace.get(doc_id).is_none() {
-                            continue;
-                        }
-                        let state = match response.result {
-                            Ok(output) => BuildState::Finished(output),
-                            Err(error) => BuildState::Failed(error),
-                        };
-                        let failed =
-                            !matches!(&state, BuildState::Finished(output) if output.success);
-                        build_states.insert(doc_id, state);
+    fn reveal_bottom_error(&mut self, error: &str) {
+        show_bottom_panel(
+            &mut self.work_area,
+            &mut self.bottom_panel,
+            &mut self.bottom_dock,
+            &mut self.bottom_visible,
+        );
+        self.bottom_panel.report_error(error);
+    }
 
-                        if workspace.active_doc().is_some_and(|doc| doc.id == doc_id) {
-                            if failed && !bottom_visible && !defer_run_error_reveal {
-                                show_bottom_panel(
-                                    &mut work_area,
-                                    &mut bottom_panel,
-                                    &mut bottom_dock,
-                                    &mut bottom_visible,
-                                );
-                                bottom_panel.show_info_mode();
-                            }
-                            console_doc_id = Some(doc_id);
-                            display_build_state(doc_id, &build_states, &mut bottom_panel);
-                        }
-                    }
+    fn open_initial_tabs(&mut self) {
+        spawn_empty_tab(
+            &mut self.workspace,
+            &mut self.tabs,
+            &mut self.tabs_ui,
+            &self.style_config,
+            self.sender,
+        );
+        for arg in std::env::args_os().skip(1) {
+            let candidate = PathBuf::from(arg);
+            if let Err(error) = open_document_path(
+                &mut self.workspace,
+                &mut self.tabs,
+                &mut self.tabs_ui,
+                &self.style_config,
+                &self.highlighter,
+                self.sender,
+                candidate,
+            ) {
+                self.bottom_panel.report_error(&error);
+            }
+        }
+        if self.bottom_panel.take_error_reveal_request() {
+            show_bottom_panel(
+                &mut self.work_area,
+                &mut self.bottom_panel,
+                &mut self.bottom_dock,
+                &mut self.bottom_visible,
+            );
+            self.bottom_panel.show_info_mode();
+        }
+        self.console_doc_id = self.workspace.active_doc().map(|doc| doc.id);
+        self.refresh_workspace_ui();
+    }
+
+    fn run_event_loop(&mut self, app: &app::App, receiver: &app::Receiver<AppMsg>) {
+        while app.wait() {
+            let mut handled_any = false;
+            let mut should_quit = false;
+
+            while let Some(message) = receiver.recv() {
+                handled_any = true;
+                invalidate_stale_search(&self.workspace, &mut self.tabs_ui, &mut self.bottom_panel);
+                if self.dispatch_message(message, app) {
+                    should_quit = true;
+                    break;
                 }
-                AppMsg::ZoomFontDelta(delta) => {
-                    let target = (style_config.font_size + delta).clamp(10, 28);
-                    if target != style_config.font_size {
-                        style_config.font_size = target;
-                        apply_styles_from_main(
-                            &style_config,
-                            &mut wind,
-                            &mut titlebar,
-                            &mut menubar,
-                            &mut tabs,
-                            &mut sidebar,
-                            &mut bottom_panel,
-                            &mut status_row,
-                            &mut status_bar,
-                            &mut status_corner,
-                            &grip_color,
-                            &live_cfg,
-                            &mut tabs_ui,
-                            &mut style_dialog,
-                        );
-                    }
+            }
+
+            if !should_quit && handled_any {
+                self.post_dispatch_sync();
+            }
+        }
+    }
+
+    fn dispatch_message(&mut self, message: AppMsg, app: &app::App) -> bool {
+        if let Some(quit) = self.try_dispatch_file_or_tab(&message, app) {
+            return quit;
+        }
+        if self.try_dispatch_edit_or_buffer(message.clone()) {
+            return false;
+        }
+        if self.try_dispatch_panel_or_search(&message) {
+            return false;
+        }
+        if self.try_dispatch_build(&message) {
+            return false;
+        }
+        self.dispatch_style_message(message);
+        false
+    }
+
+    fn try_dispatch_file_or_tab(&mut self, message: &AppMsg, app: &app::App) -> Option<bool> {
+        match *message {
+            AppMsg::FileNew => {
+                spawn_empty_tab(
+                    &mut self.workspace,
+                    &mut self.tabs,
+                    &mut self.tabs_ui,
+                    &self.style_config,
+                    self.sender,
+                );
+            }
+            AppMsg::FileOpen => {
+                if let Err(error) = handle_file_open(
+                    &mut self.workspace,
+                    &mut self.tabs,
+                    &mut self.tabs_ui,
+                    &self.style_config,
+                    &self.highlighter,
+                    self.sender,
+                ) {
+                    self.reveal_bottom_error(&error);
                 }
-                AppMsg::ZoomFontReset => {
-                    if style_config.font_size != 15 {
-                        style_config.font_size = 15;
-                        apply_styles_from_main(
-                            &style_config,
-                            &mut wind,
-                            &mut titlebar,
-                            &mut menubar,
-                            &mut tabs,
-                            &mut sidebar,
-                            &mut bottom_panel,
-                            &mut status_row,
-                            &mut status_bar,
-                            &mut status_corner,
-                            &grip_color,
-                            &live_cfg,
-                            &mut tabs_ui,
-                            &mut style_dialog,
-                        );
-                    }
+            }
+            AppMsg::FileSave => self.handle_save_active(false),
+            AppMsg::FileSaveAs => self.handle_save_active(true),
+            AppMsg::ActivateTab(doc_id) => self.handle_activate_tab(doc_id),
+            AppMsg::TabSwitched => {
+                if let Some(doc_id) = self.workspace.active_doc().map(|doc| doc.id) {
+                    activate_tab_ui(&mut self.tabs, &mut self.tabs_ui, doc_id);
                 }
-                AppMsg::OpenStyleDialog => style_dialog.show(&style_config),
-                AppMsg::CloseStyleDialog => style_dialog.hide(),
-                AppMsg::StyleApplyPreset(preset) => {
-                    apply_preset_preserving_ux(&mut style_config, preset);
-                    apply_styles_from_main(
-                        &style_config,
-                        &mut wind,
-                        &mut titlebar,
-                        &mut menubar,
-                        &mut tabs,
-                        &mut sidebar,
-                        &mut bottom_panel,
-                        &mut status_row,
-                        &mut status_bar,
-                        &mut status_corner,
-                        &grip_color,
-                        &live_cfg,
-                        &mut tabs_ui,
-                        &mut style_dialog,
-                    );
-                }
-                AppMsg::StyleApplySkin(skin) => {
-                    style_config.ui_skin = skin;
-                    apply_styles_from_main(
-                        &style_config,
-                        &mut wind,
-                        &mut titlebar,
-                        &mut menubar,
-                        &mut tabs,
-                        &mut sidebar,
-                        &mut bottom_panel,
-                        &mut status_row,
-                        &mut status_bar,
-                        &mut status_corner,
-                        &grip_color,
-                        &live_cfg,
-                        &mut tabs_ui,
-                        &mut style_dialog,
-                    );
-                }
-                AppMsg::StylePresetChoiceChanged => {
-                    if let Some(preset) = style_dialog.selected_preset() {
-                        apply_preset_preserving_ux(&mut style_config, preset);
-                        apply_styles_from_main(
-                            &style_config,
-                            &mut wind,
-                            &mut titlebar,
-                            &mut menubar,
-                            &mut tabs,
-                            &mut sidebar,
-                            &mut bottom_panel,
-                            &mut status_row,
-                            &mut status_bar,
-                            &mut status_corner,
-                            &grip_color,
-                            &live_cfg,
-                            &mut tabs_ui,
-                            &mut style_dialog,
-                        );
-                    }
-                }
-                AppMsg::StyleSkinChanged => {
-                    style_config.ui_skin = style_dialog.selected_ui_skin();
-                    apply_styles_from_main(
-                        &style_config,
-                        &mut wind,
-                        &mut titlebar,
-                        &mut menubar,
-                        &mut tabs,
-                        &mut sidebar,
-                        &mut bottom_panel,
-                        &mut status_row,
-                        &mut status_bar,
-                        &mut status_corner,
-                        &grip_color,
-                        &live_cfg,
-                        &mut tabs_ui,
-                        &mut style_dialog,
-                    );
-                }
-                AppMsg::StyleWindowControlsChanged => {
-                    style_config.window_controls = style_dialog.selected_window_controls();
-                    apply_styles_from_main(
-                        &style_config,
-                        &mut wind,
-                        &mut titlebar,
-                        &mut menubar,
-                        &mut tabs,
-                        &mut sidebar,
-                        &mut bottom_panel,
-                        &mut status_row,
-                        &mut status_bar,
-                        &mut status_corner,
-                        &grip_color,
-                        &live_cfg,
-                        &mut tabs_ui,
-                        &mut style_dialog,
-                    );
-                }
-                AppMsg::StyleCursorShapeChanged => {
-                    style_config.cursor_shape = style_dialog.selected_cursor_shape();
-                    apply_styles_from_main(
-                        &style_config,
-                        &mut wind,
-                        &mut titlebar,
-                        &mut menubar,
-                        &mut tabs,
-                        &mut sidebar,
-                        &mut bottom_panel,
-                        &mut status_row,
-                        &mut status_bar,
-                        &mut status_corner,
-                        &grip_color,
-                        &live_cfg,
-                        &mut tabs_ui,
-                        &mut style_dialog,
-                    );
-                }
-                AppMsg::StyleGuidesChanged => {
-                    style_config.column_ruler = style_dialog.selected_column_ruler();
-                    style_config.highlight_active_line =
-                        style_dialog.selected_highlight_active_line();
-                    style_config.highlight_matching_brackets =
-                        style_dialog.selected_highlight_brackets();
-                    apply_styles_from_main(
-                        &style_config,
-                        &mut wind,
-                        &mut titlebar,
-                        &mut menubar,
-                        &mut tabs,
-                        &mut sidebar,
-                        &mut bottom_panel,
-                        &mut status_row,
-                        &mut status_bar,
-                        &mut status_corner,
-                        &grip_color,
-                        &live_cfg,
-                        &mut tabs_ui,
-                        &mut style_dialog,
-                    );
-                }
-                AppMsg::StyleImportClipboardJson => {
-                    style_dialog.request_clipboard_paste();
-                }
-                AppMsg::StyleImportedJsonText(json_text) => {
-                    match style_config.from_imported_json(&json_text) {
-                        Ok((imported, theme_name)) => {
-                            style_config = imported;
-                            apply_styles_from_main(
-                                &style_config,
-                                &mut wind,
-                                &mut titlebar,
-                                &mut menubar,
-                                &mut tabs,
-                                &mut sidebar,
-                                &mut bottom_panel,
-                                &mut status_row,
-                                &mut status_bar,
-                                &mut status_corner,
-                                &grip_color,
-                                &live_cfg,
-                                &mut tabs_ui,
-                                &mut style_dialog,
-                            );
-                            let label = theme_name.as_deref().unwrap_or("пользовательская");
-                            bottom_panel.append_log(
-                                &format!("Импортирована JSON-палитра «{}».", label),
-                                None,
-                            );
-                        }
-                        Err(error) => {
-                            show_bottom_panel(
-                                &mut work_area,
-                                &mut bottom_panel,
-                                &mut bottom_dock,
-                                &mut bottom_visible,
-                            );
-                            bottom_panel.report_error(&error);
-                        }
-                    }
-                }
-                AppMsg::StyleImportFileJson => match read_json_theme_file_dialog() {
-                    Ok(Some((json_text, source_path))) => {
-                        match style_config.from_imported_json(&json_text) {
-                            Ok((imported, theme_name)) => {
-                                style_config = imported;
-                                apply_styles_from_main(
-                                    &style_config,
-                                    &mut wind,
-                                    &mut titlebar,
-                                    &mut menubar,
-                                    &mut tabs,
-                                    &mut sidebar,
-                                    &mut bottom_panel,
-                                    &mut status_row,
-                                    &mut status_bar,
-                                    &mut status_corner,
-                                    &grip_color,
-                                    &live_cfg,
-                                    &mut tabs_ui,
-                                    &mut style_dialog,
-                                );
-                                let label = theme_name.as_deref().unwrap_or("пользовательская");
-                                bottom_panel.append_log(
-                                    &format!(
-                                        "Импортирована JSON-палитра «{}» из «{}».",
-                                        label,
-                                        source_path.display()
-                                    ),
-                                    None,
-                                );
-                            }
-                            Err(error) => {
-                                show_bottom_panel(
-                                    &mut work_area,
-                                    &mut bottom_panel,
-                                    &mut bottom_dock,
-                                    &mut bottom_visible,
-                                );
-                                bottom_panel.report_error(&error);
-                            }
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        show_bottom_panel(
-                            &mut work_area,
-                            &mut bottom_panel,
-                            &mut bottom_dock,
-                            &mut bottom_visible,
-                        );
-                        bottom_panel.report_error(&error);
-                    }
-                },
-                AppMsg::StyleFontChanged => {
-                    style_config.font_family = style_dialog.selected_font_family();
-                    apply_styles_from_main(
-                        &style_config,
-                        &mut wind,
-                        &mut titlebar,
-                        &mut menubar,
-                        &mut tabs,
-                        &mut sidebar,
-                        &mut bottom_panel,
-                        &mut status_row,
-                        &mut status_bar,
-                        &mut status_corner,
-                        &grip_color,
-                        &live_cfg,
-                        &mut tabs_ui,
-                        &mut style_dialog,
-                    );
-                }
-                AppMsg::StyleFontSizeChanged => {
-                    style_config.font_size = style_dialog.selected_font_size();
-                    apply_styles_from_main(
-                        &style_config,
-                        &mut wind,
-                        &mut titlebar,
-                        &mut menubar,
-                        &mut tabs,
-                        &mut sidebar,
-                        &mut bottom_panel,
-                        &mut status_row,
-                        &mut status_bar,
-                        &mut status_corner,
-                        &grip_color,
-                        &live_cfg,
-                        &mut tabs_ui,
-                        &mut style_dialog,
-                    );
-                }
-                AppMsg::StylePickBackground => {
-                    if let Some(color) = pick_color_dialog(
-                        "Выбор цвета фона редактора",
-                        style_config.background_rgb,
-                        &style_config,
-                    ) {
-                        style_config.background_rgb = color;
-                        if style_config.is_dark() {
-                            style_config.gutter_bg_rgb = (
-                                color.0.saturating_add(10),
-                                color.1.saturating_add(12),
-                                color.2.saturating_add(16),
-                            );
-                            style_config.gutter_fg_rgb = (140, 156, 184);
-                        } else {
-                            style_config.gutter_bg_rgb = (
-                                color.0.saturating_sub(14),
-                                color.1.saturating_sub(10),
-                                color.2.saturating_sub(6),
-                            );
-                            style_config.gutter_fg_rgb = (71, 85, 105);
-                        }
-                        apply_styles_from_main(
-                            &style_config,
-                            &mut wind,
-                            &mut titlebar,
-                            &mut menubar,
-                            &mut tabs,
-                            &mut sidebar,
-                            &mut bottom_panel,
-                            &mut status_row,
-                            &mut status_bar,
-                            &mut status_corner,
-                            &grip_color,
-                            &live_cfg,
-                            &mut tabs_ui,
-                            &mut style_dialog,
-                        );
-                    }
-                }
-                AppMsg::StylePickTokenColor(category) => {
-                    let old = style_config.rule(category);
-                    if let Some(color) = pick_color_dialog(
-                        &format!("Палитра цвета — {}", category.display_name()),
-                        old.rgb,
-                        &style_config,
-                    ) {
-                        style_config.set_rule(
-                            category,
-                            TokenStyleRule {
-                                rgb: color,
-                                weight: old.weight,
-                            },
-                        );
-                        apply_styles_from_main(
-                            &style_config,
-                            &mut wind,
-                            &mut titlebar,
-                            &mut menubar,
-                            &mut tabs,
-                            &mut sidebar,
-                            &mut bottom_panel,
-                            &mut status_row,
-                            &mut status_bar,
-                            &mut status_corner,
-                            &grip_color,
-                            &live_cfg,
-                            &mut tabs_ui,
-                            &mut style_dialog,
-                        );
-                    }
-                }
-                AppMsg::StyleWeightChanged(category) => {
-                    if let Some(weight) = style_dialog.selected_weight(category) {
-                        let old = style_config.rule(category);
-                        style_config.set_rule(
-                            category,
-                            TokenStyleRule {
-                                rgb: old.rgb,
-                                weight,
-                            },
-                        );
-                        apply_styles_from_main(
-                            &style_config,
-                            &mut wind,
-                            &mut titlebar,
-                            &mut menubar,
-                            &mut tabs,
-                            &mut sidebar,
-                            &mut bottom_panel,
-                            &mut status_row,
-                            &mut status_bar,
-                            &mut status_corner,
-                            &grip_color,
-                            &live_cfg,
-                            &mut tabs_ui,
-                            &mut style_dialog,
-                        );
-                    }
-                }
-                AppMsg::CloseActiveTab | AppMsg::CloseTab(_) => {
-                    let target_doc_id = match message {
-                        AppMsg::CloseTab(id) => Some(id),
-                        _ => workspace.active_doc().map(|doc| doc.id),
-                    };
-                    if let Some(doc_id) = target_doc_id
-                        && workspace.get(doc_id).is_some()
-                        && confirm_close_doc(
-                            &mut workspace,
-                            &mut tabs,
-                            &mut tabs_ui,
-                            &style_config,
-                            &mut bottom_panel,
-                            doc_id,
-                        ) == CloseDecision::Proceed
-                    {
-                        build_states.remove(&doc_id);
-                        remove_tab_by_id(&mut workspace, &mut tabs, &mut tabs_ui, doc_id);
-                        if tabs_ui.is_empty() {
-                            spawn_empty_tab(
-                                &mut workspace,
-                                &mut tabs,
-                                &mut tabs_ui,
-                                &style_config,
-                                sender,
-                            );
-                        } else if let Some(active_id) = workspace.active_doc().map(|doc| doc.id) {
-                            activate_tab_ui(&mut tabs, &mut tabs_ui, active_id);
-                        }
-                        tabs.redraw();
-                    }
-                }
-                AppMsg::AppExit => {
-                    let doc_ids: Vec<_> = workspace.documents().iter().map(|doc| doc.id).collect();
-                    let mut can_exit = true;
-                    for doc_id in doc_ids {
-                        if workspace.get(doc_id).is_some_and(|doc| doc.is_dirty) {
-                            workspace.set_active(doc_id);
-                            activate_tab_ui(&mut tabs, &mut tabs_ui, doc_id);
-                            if confirm_close_doc(
-                                &mut workspace,
-                                &mut tabs,
-                                &mut tabs_ui,
-                                &style_config,
-                                &mut bottom_panel,
-                                doc_id,
-                            ) == CloseDecision::Cancel
-                            {
-                                can_exit = false;
-                                break;
-                            }
-                        }
-                    }
-                    if can_exit {
-                        let layout = EditorLayout {
-                            sidebar_visible,
-                            sidebar_width: sidebar_width.get(),
-                            bottom_height: bottom_height.get(),
-                        };
-                        if layout != initial_layout
-                            && let Err(error) = layout.save(layout_path)
-                        {
-                            eprintln!("Не удалось сохранить раскладку окна: {error}");
-                        }
-                        should_quit = true;
-                        style_dialog.hide();
-                        app.quit();
-                        break;
-                    }
+            }
+            AppMsg::CloseActiveTab => self.handle_close_tab(None),
+            AppMsg::CloseTab(doc_id) => self.handle_close_tab(Some(doc_id)),
+            AppMsg::AppExit => return Some(self.handle_app_exit(app)),
+            _ => return None,
+        }
+        Some(false)
+    }
+
+    fn handle_save_active(&mut self, force_save_as: bool) {
+        let Some(doc_id) = self.workspace.active_doc().map(|doc| doc.id) else {
+            return;
+        };
+        if let Err(error) = save_doc_with_ui(
+            &mut self.workspace,
+            &mut self.tabs,
+            &mut self.tabs_ui,
+            doc_id,
+            force_save_as,
+        ) {
+            self.reveal_bottom_error(&error);
+        } else {
+            self.last_symbol_state = None;
+        }
+    }
+
+    fn handle_activate_tab(&mut self, doc_id: usize) {
+        if self.workspace.get(doc_id).is_none() {
+            return;
+        }
+        if let Some(prev_id) = self.workspace.active_doc().map(|doc| doc.id)
+            && let Some(prev_pos) = self
+                .tabs_ui
+                .iter()
+                .find(|t| t.doc_id == prev_id)
+                .map(|t| t.editor.insert_position())
+            && let Some(prev_doc) = self.workspace.get_mut(prev_id)
+        {
+            prev_doc.cursor_pos = prev_pos;
+        }
+        self.workspace.set_active(doc_id);
+        activate_tab_ui(&mut self.tabs, &mut self.tabs_ui, doc_id);
+        if let Some(tab) = self.tabs_ui.iter_mut().find(|t| t.doc_id == doc_id) {
+            if let Some(cursor) = self.workspace.get(doc_id).map(|doc| doc.cursor_pos) {
+                tab.editor.set_insert_position(cursor);
+            }
+            tab.refresh_cursor_decorations();
+        }
+    }
+
+    fn handle_close_tab(&mut self, target: Option<usize>) {
+        let target_doc_id = target.or_else(|| self.workspace.active_doc().map(|doc| doc.id));
+        let Some(doc_id) = target_doc_id else {
+            return;
+        };
+        if self.workspace.get(doc_id).is_none() {
+            return;
+        }
+        if confirm_close_doc(
+            &mut self.workspace,
+            &mut self.tabs,
+            &mut self.tabs_ui,
+            &self.style_config,
+            &mut self.bottom_panel,
+            doc_id,
+        ) != CloseDecision::Proceed
+        {
+            return;
+        }
+        self.build_states.remove(&doc_id);
+        remove_tab_by_id(
+            &mut self.workspace,
+            &mut self.tabs,
+            &mut self.tabs_ui,
+            doc_id,
+        );
+        if self.tabs_ui.is_empty() {
+            spawn_empty_tab(
+                &mut self.workspace,
+                &mut self.tabs,
+                &mut self.tabs_ui,
+                &self.style_config,
+                self.sender,
+            );
+        } else if let Some(active_id) = self.workspace.active_doc().map(|doc| doc.id) {
+            activate_tab_ui(&mut self.tabs, &mut self.tabs_ui, active_id);
+        }
+        self.tabs.redraw();
+    }
+
+    fn handle_app_exit(&mut self, app: &app::App) -> bool {
+        let doc_ids: Vec<_> = self
+            .workspace
+            .documents()
+            .iter()
+            .map(|doc| doc.id)
+            .collect();
+        for doc_id in doc_ids {
+            if self.workspace.get(doc_id).is_some_and(|doc| doc.is_dirty) {
+                self.workspace.set_active(doc_id);
+                activate_tab_ui(&mut self.tabs, &mut self.tabs_ui, doc_id);
+                if confirm_close_doc(
+                    &mut self.workspace,
+                    &mut self.tabs,
+                    &mut self.tabs_ui,
+                    &self.style_config,
+                    &mut self.bottom_panel,
+                    doc_id,
+                ) == CloseDecision::Cancel
+                {
+                    return false;
                 }
             }
         }
-
-        if should_quit || !handled_any {
-            continue;
+        let layout = EditorLayout {
+            sidebar_visible: self.sidebar_visible,
+            sidebar_width: self.sidebar_width.get(),
+            bottom_height: self.bottom_dock.height.get(),
+        };
+        if layout != self.initial_layout
+            && let Err(error) = layout.save(Path::new(LAYOUT_CONFIG_FILENAME))
+        {
+            eprintln!("Не удалось сохранить раскладку окна: {error}");
         }
-        invalidate_stale_search(&workspace, &mut tabs_ui, &mut bottom_panel);
+        self.style_dialog.hide();
+        app.quit();
+        true
+    }
 
-        let reveal_error = bottom_panel.take_error_reveal_request();
-        let active_console_doc = workspace.active_doc().map(|doc| doc.id);
+    fn try_dispatch_edit_or_buffer(&mut self, message: AppMsg) -> bool {
+        match message {
+            AppMsg::CursorMoved(doc_id) => {
+                if let Some(tab) = self.tabs_ui.iter_mut().find(|tab| tab.doc_id == doc_id) {
+                    let cursor = tab.editor.insert_position();
+                    if let Some(doc) = self.workspace.get_mut(doc_id) {
+                        doc.cursor_pos = cursor;
+                    }
+                    tab.refresh_cursor_decorations();
+                }
+            }
+            AppMsg::BufferChanged(doc_id) => {
+                process_buffer_change(
+                    doc_id,
+                    None,
+                    &mut self.workspace,
+                    &mut self.tabs_ui,
+                    &self.highlighter,
+                );
+                self.tabs.redraw();
+            }
+            AppMsg::BufferEdited(doc_id, command) => {
+                process_buffer_change(
+                    doc_id,
+                    Some(command),
+                    &mut self.workspace,
+                    &mut self.tabs_ui,
+                    &self.highlighter,
+                );
+                self.tabs.redraw();
+            }
+            AppMsg::HighlightReady => self.drain_highlight_responses(),
+            AppMsg::EditUndo => self.handle_undo_redo(false),
+            AppMsg::EditRedo => self.handle_undo_redo(true),
+            AppMsg::EditCut | AppMsg::EditCopy | AppMsg::EditPaste => {
+                self.handle_clipboard_action(&message);
+            }
+            AppMsg::EditSelectAll => {
+                if let Some(tab) = active_tab_mut(&self.workspace, &mut self.tabs_ui) {
+                    tab.buffer.select(0, tab.buffer.length());
+                    let _ = tab.editor.take_focus();
+                }
+            }
+            AppMsg::FormatCode => self.handle_format_code(),
+            AppMsg::ToggleBreakpointCurrent => self.handle_toggle_current_breakpoint(),
+            AppMsg::ToggleBreakpoint(doc_id, line) => {
+                toggle_breakpoint(doc_id, line, &mut self.workspace, &mut self.tabs_ui);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn drain_highlight_responses(&mut self) {
+        while let Some(response) = self.highlighter.try_recv() {
+            let current = self
+                .workspace
+                .get(response.doc_id)
+                .is_some_and(|doc| doc.revision == response.revision);
+            if current
+                && let Some(tab) = self
+                    .tabs_ui
+                    .iter_mut()
+                    .find(|tab| tab.doc_id == response.doc_id)
+                && tab.buffer.length() as usize == response.style_string.len()
+            {
+                tab.apply_highlight_string(&response.style_string);
+            }
+        }
+    }
+
+    fn handle_undo_redo(&mut self, redo: bool) {
+        let Some(doc_id) = self.workspace.active_doc().map(|doc| doc.id) else {
+            return;
+        };
+        if let Err(error) = replay_history(
+            doc_id,
+            redo,
+            &mut self.workspace,
+            &mut self.tabs_ui,
+            &self.highlighter,
+        ) {
+            self.bottom_panel.report_error(&error);
+        }
+        self.tabs.redraw();
+    }
+
+    fn handle_clipboard_action(&mut self, message: &AppMsg) {
+        let Some(tab) = active_tab_mut(&self.workspace, &mut self.tabs_ui) else {
+            return;
+        };
+        match message {
+            AppMsg::EditCut => tab.editor.cut(),
+            AppMsg::EditCopy => tab.editor.copy(),
+            AppMsg::EditPaste => tab.editor.paste(),
+            _ => {}
+        }
+    }
+
+    fn handle_format_code(&mut self) {
+        let Some(doc_id) = self.workspace.active_doc().map(|doc| doc.id) else {
+            return;
+        };
+        let (source, lang, cursor) = self
+            .workspace
+            .get(doc_id)
+            .map(|doc| {
+                let lang = SourceLanguage::from_path_and_text(
+                    doc.file_path.as_deref(),
+                    &doc.current_content,
+                );
+                (doc.current_content.clone(), lang, doc.cursor_pos)
+            })
+            .unwrap_or_else(|| (String::new(), SourceLanguage::Rust, 0));
+
+        let formatted = match lang {
+            SourceLanguage::Rust => format_rust_code(&source),
+            SourceLanguage::Python => format_python_code(&source),
+            SourceLanguage::C | SourceLanguage::Cpp | SourceLanguage::PlainText => {
+                fltk::dialog::message_default(
+                    "Автоформатирование доступно только для Rust и Python.",
+                );
+                return;
+            }
+        };
+
+        if let Err(error) = apply_atomic_text_change(
+            doc_id,
+            formatted,
+            cursor,
+            &mut self.workspace,
+            &mut self.tabs_ui,
+            &self.highlighter,
+        ) {
+            self.bottom_panel.report_error(&error);
+        } else {
+            self.bottom_panel
+                .append_log("Код автоматически выровнен.", None);
+        }
+        self.tabs.redraw();
+    }
+
+    fn handle_toggle_current_breakpoint(&mut self) {
+        if let Some(doc_id) = self.workspace.active_doc().map(|doc| doc.id)
+            && let Some(line) = self
+                .tabs_ui
+                .iter()
+                .find(|tab| tab.doc_id == doc_id)
+                .map(EditorTab::current_line)
+        {
+            toggle_breakpoint(doc_id, line, &mut self.workspace, &mut self.tabs_ui);
+        }
+    }
+
+    fn try_dispatch_panel_or_search(&mut self, message: &AppMsg) -> bool {
+        match *message {
+            AppMsg::WindowResized => self.handle_window_resized(),
+            AppMsg::ToggleSidebar => {
+                self.sidebar_visible = !self.sidebar_visible;
+                set_sidebar_visible(
+                    &mut self.center_row,
+                    &mut self.sidebar,
+                    &mut self.sidebar_splitter,
+                    self.sidebar_width.get(),
+                    self.sidebar_visible,
+                );
+            }
+            AppMsg::ToggleBottomPanel => {
+                self.bottom_visible = !self.bottom_visible;
+                if !self.bottom_visible {
+                    self.defer_run_error_reveal = true;
+                }
+                set_bottom_visible(
+                    &mut self.work_area,
+                    &mut self.bottom_panel,
+                    &mut self.bottom_dock,
+                    self.bottom_visible,
+                );
+            }
+            AppMsg::ToggleTerminalCorner => self.handle_toggle_terminal_corner(),
+            AppMsg::HideBottomPanel => {
+                self.bottom_visible = false;
+                self.defer_run_error_reveal = true;
+                set_bottom_visible(
+                    &mut self.work_area,
+                    &mut self.bottom_panel,
+                    &mut self.bottom_dock,
+                    false,
+                );
+            }
+            AppMsg::ShowSearchPanel => {
+                show_bottom_panel(
+                    &mut self.work_area,
+                    &mut self.bottom_panel,
+                    &mut self.bottom_dock,
+                    &mut self.bottom_visible,
+                );
+                self.bottom_panel.show_search_mode();
+            }
+            AppMsg::ShowInfoPanel => {
+                show_bottom_panel(
+                    &mut self.work_area,
+                    &mut self.bottom_panel,
+                    &mut self.bottom_dock,
+                    &mut self.bottom_visible,
+                );
+                self.bottom_panel.show_info_mode();
+            }
+            AppMsg::SidebarSymbolChosen => {
+                if let Some(symbol) = self.sidebar.selected_symbol()
+                    && let Some(tab) = active_tab_mut(&self.workspace, &mut self.tabs_ui)
+                {
+                    tab.goto_line(symbol.line, 1);
+                }
+            }
+            AppMsg::SearchFind => {
+                execute_search(&self.workspace, &mut self.tabs_ui, &mut self.bottom_panel);
+            }
+            AppMsg::SearchQueryChanged => {}
+            AppMsg::SearchNext => self.handle_search_next(),
+            AppMsg::SearchResultChosen => {
+                if let Some(found) = self.bottom_panel.selected_search_match() {
+                    goto_search_match(&self.workspace, &mut self.tabs_ui, &found);
+                }
+            }
+            AppMsg::SearchReplace => self.handle_search_replace(false),
+            AppMsg::SearchReplaceAll => self.handle_search_replace(true),
+            AppMsg::BreakpointItemChosen => {
+                if let Some(line) = self.bottom_panel.selected_breakpoint_line()
+                    && let Some(tab) = active_tab_mut(&self.workspace, &mut self.tabs_ui)
+                {
+                    tab.goto_line(line, 1);
+                }
+            }
+            AppMsg::ConsoleItemChosen => self.handle_console_item_chosen(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn handle_window_resized(&mut self) {
+        if !self.sidebar_visible {
+            return;
+        }
+        let clamped_w = clamp_sidebar_width(self.sidebar_width.get(), self.center_row.w());
+        if clamped_w != self.sidebar.root.w() {
+            self.center_row.fixed(&self.sidebar.root, clamped_w);
+            self.center_row.layout();
+        }
+    }
+
+    fn handle_toggle_terminal_corner(&mut self) {
+        if !self.bottom_visible {
+            show_bottom_panel(
+                &mut self.work_area,
+                &mut self.bottom_panel,
+                &mut self.bottom_dock,
+                &mut self.bottom_visible,
+            );
+            self.bottom_panel.show_info_mode();
+        } else if !self.bottom_panel.is_info_mode() {
+            self.bottom_panel.show_info_mode();
+        } else {
+            self.bottom_visible = false;
+            self.defer_run_error_reveal = true;
+            set_bottom_visible(
+                &mut self.work_area,
+                &mut self.bottom_panel,
+                &mut self.bottom_dock,
+                false,
+            );
+        }
+    }
+
+    fn handle_search_next(&mut self) {
+        if self.bottom_panel.search_match_count() == 0 {
+            execute_search(&self.workspace, &mut self.tabs_ui, &mut self.bottom_panel);
+        }
+        if let Some(found) = self.bottom_panel.next_search_match() {
+            goto_search_match(&self.workspace, &mut self.tabs_ui, &found);
+        }
+    }
+
+    fn handle_search_replace(&mut self, prefer_replace_all: bool) {
+        if self.bottom_panel.search_match_count() == 0 {
+            execute_search(&self.workspace, &mut self.tabs_ui, &mut self.bottom_panel);
+        }
+        handle_replace_request(
+            prefer_replace_all,
+            &self.style_config,
+            &mut self.workspace,
+            &mut self.tabs_ui,
+            &self.highlighter,
+            &mut self.bottom_panel,
+        );
+        self.tabs.redraw();
+    }
+
+    fn handle_console_item_chosen(&mut self) {
+        if let Some(target) = self.bottom_panel.selected_console_target()
+            && let Err(error) = navigate_to_target(
+                target,
+                &mut self.workspace,
+                &mut self.tabs,
+                &mut self.tabs_ui,
+                &self.style_config,
+                &self.highlighter,
+                self.sender,
+            )
+        {
+            self.bottom_panel.report_error(&error);
+        }
+    }
+
+    fn try_dispatch_build(&mut self, message: &AppMsg) -> bool {
+        match *message {
+            AppMsg::RunCurrent => self.handle_run_current(),
+            AppMsg::RunnerReady => self.drain_runner_responses(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn ensure_saved_for_run(&mut self, doc_id: usize) -> bool {
+        let must_save = self
+            .workspace
+            .get(doc_id)
+            .is_some_and(|doc| doc.file_path.is_none() || doc.is_dirty);
+        if !must_save {
+            return true;
+        }
+        match save_doc_with_ui(
+            &mut self.workspace,
+            &mut self.tabs,
+            &mut self.tabs_ui,
+            doc_id,
+            false,
+        ) {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.reveal_bottom_error(&error);
+                false
+            }
+        }
+    }
+
+    fn handle_run_current(&mut self) {
+        if self.running_doc_id.is_some() {
+            return;
+        }
+        let Some(doc_id) = self.workspace.active_doc().map(|doc| doc.id) else {
+            return;
+        };
+        if !self.ensure_saved_for_run(doc_id) {
+            return;
+        }
+        let Some(path) = self
+            .workspace
+            .get(doc_id)
+            .and_then(|doc| doc.file_path.clone())
+        else {
+            return;
+        };
+
+        self.defer_run_error_reveal = false;
+        self.build_states
+            .insert(doc_id, BuildState::Running(path.clone()));
+        match self.runner.submit(RunRequest {
+            doc_id,
+            file_path: path,
+        }) {
+            Ok(()) => self.running_doc_id = Some(doc_id),
+            Err(error) => {
+                self.build_states.insert(doc_id, BuildState::Failed(error));
+                if !self.bottom_visible {
+                    show_bottom_panel(
+                        &mut self.work_area,
+                        &mut self.bottom_panel,
+                        &mut self.bottom_dock,
+                        &mut self.bottom_visible,
+                    );
+                    self.bottom_panel.show_info_mode();
+                }
+            }
+        }
+        self.console_doc_id = Some(doc_id);
+        display_build_state(doc_id, &self.build_states, &mut self.bottom_panel);
+    }
+
+    fn drain_runner_responses(&mut self) {
+        while let Some(response) = self.runner.try_recv() {
+            let doc_id = response.doc_id;
+            if self.running_doc_id == Some(doc_id) {
+                self.running_doc_id = None;
+            }
+            if self.workspace.get(doc_id).is_none() {
+                continue;
+            }
+            let state = match response.result {
+                Ok(output) => BuildState::Finished(output),
+                Err(error) => BuildState::Failed(error),
+            };
+            let failed = !matches!(&state, BuildState::Finished(output) if output.success);
+            self.build_states.insert(doc_id, state);
+
+            if self
+                .workspace
+                .active_doc()
+                .is_some_and(|doc| doc.id == doc_id)
+            {
+                if failed && !self.bottom_visible && !self.defer_run_error_reveal {
+                    show_bottom_panel(
+                        &mut self.work_area,
+                        &mut self.bottom_panel,
+                        &mut self.bottom_dock,
+                        &mut self.bottom_visible,
+                    );
+                    self.bottom_panel.show_info_mode();
+                }
+                self.console_doc_id = Some(doc_id);
+                display_build_state(doc_id, &self.build_states, &mut self.bottom_panel);
+            }
+        }
+    }
+
+    fn dispatch_style_message(&mut self, message: AppMsg) {
+        match message {
+            AppMsg::ZoomFontDelta(delta) => {
+                self.set_clamped_font_size(self.style_config.font_size + delta);
+            }
+            AppMsg::ZoomFontReset => self.set_clamped_font_size(15),
+            AppMsg::OpenStyleDialog => self.style_dialog.show(&self.style_config),
+            AppMsg::CloseStyleDialog => self.style_dialog.hide(),
+            AppMsg::StyleApplyPreset(preset) => {
+                apply_preset_preserving_ux(&mut self.style_config, preset);
+                self.apply_styles();
+            }
+            AppMsg::StyleApplySkin(skin) => {
+                self.style_config.ui_skin = skin;
+                self.apply_styles();
+            }
+            AppMsg::StylePresetChoiceChanged => {
+                if let Some(preset) = self.style_dialog.selected_preset() {
+                    apply_preset_preserving_ux(&mut self.style_config, preset);
+                    self.apply_styles();
+                }
+            }
+            AppMsg::StyleSkinChanged => {
+                self.style_config.ui_skin = self.style_dialog.selected_ui_skin();
+                self.apply_styles();
+            }
+            AppMsg::StyleWindowControlsChanged => {
+                self.style_config.window_controls = self.style_dialog.selected_window_controls();
+                self.apply_styles();
+            }
+            AppMsg::StyleCursorShapeChanged => {
+                self.style_config.cursor_shape = self.style_dialog.selected_cursor_shape();
+                self.apply_styles();
+            }
+            AppMsg::StyleGuidesChanged => {
+                self.style_config.column_ruler = self.style_dialog.selected_column_ruler();
+                self.style_config.highlight_active_line =
+                    self.style_dialog.selected_highlight_active_line();
+                self.style_config.highlight_matching_brackets =
+                    self.style_dialog.selected_highlight_brackets();
+                self.apply_styles();
+            }
+            AppMsg::StyleImportClipboardJson => self.style_dialog.request_clipboard_paste(),
+            AppMsg::StyleImportedJsonText(json_text) => {
+                self.apply_imported_json_theme(&json_text, None);
+            }
+            AppMsg::StyleImportFileJson => self.handle_import_json_file(),
+            AppMsg::StyleFontChanged => {
+                self.style_config.font_family = self.style_dialog.selected_font_family();
+                self.apply_styles();
+            }
+            AppMsg::StyleFontSizeChanged => {
+                self.style_config.font_size = self.style_dialog.selected_font_size();
+                self.apply_styles();
+            }
+            AppMsg::StylePickBackground => self.handle_pick_background_color(),
+            AppMsg::StylePickTokenColor(category) => self.handle_pick_token_color(category),
+            AppMsg::StyleWeightChanged(category) => self.handle_weight_changed(category),
+            _ => {}
+        }
+    }
+
+    fn set_clamped_font_size(&mut self, raw_size: i32) {
+        let target = raw_size.clamp(10, 28);
+        if target != self.style_config.font_size {
+            self.style_config.font_size = target;
+            self.apply_styles();
+        }
+    }
+
+    fn apply_imported_json_theme(&mut self, json_text: &str, source_path: Option<&Path>) {
+        match self.style_config.from_imported_json(json_text) {
+            Ok((imported, theme_name)) => {
+                self.style_config = imported;
+                self.apply_styles();
+                let label = theme_name.as_deref().unwrap_or("пользовательская");
+                let msg = match source_path {
+                    Some(path) => format!(
+                        "Импортирована JSON-палитра «{}» из «{}».",
+                        label,
+                        path.display()
+                    ),
+                    None => format!("Импортирована JSON-палитра «{}».", label),
+                };
+                self.bottom_panel.append_log(&msg, None);
+            }
+            Err(error) => self.reveal_bottom_error(&error),
+        }
+    }
+
+    fn handle_import_json_file(&mut self) {
+        match read_json_theme_file_dialog() {
+            Ok(Some((json_text, source_path))) => {
+                self.apply_imported_json_theme(&json_text, Some(&source_path));
+            }
+            Ok(None) => {}
+            Err(error) => self.reveal_bottom_error(&error),
+        }
+    }
+
+    fn handle_pick_background_color(&mut self) {
+        let Some(color) = pick_color_dialog(
+            "Выбор цвета фона редактора",
+            self.style_config.background_rgb,
+            &self.style_config,
+        ) else {
+            return;
+        };
+        self.style_config.background_rgb = color;
+        if self.style_config.is_dark() {
+            self.style_config.gutter_bg_rgb = (
+                color.0.saturating_add(10),
+                color.1.saturating_add(12),
+                color.2.saturating_add(16),
+            );
+            self.style_config.gutter_fg_rgb = (140, 156, 184);
+        } else {
+            self.style_config.gutter_bg_rgb = (
+                color.0.saturating_sub(14),
+                color.1.saturating_sub(10),
+                color.2.saturating_sub(6),
+            );
+            self.style_config.gutter_fg_rgb = (71, 85, 105);
+        }
+        self.apply_styles();
+    }
+
+    fn handle_pick_token_color(&mut self, category: TokenCategory) {
+        let old = self.style_config.rule(category);
+        if let Some(color) = pick_color_dialog(
+            &format!("Палитра цвета — {}", category.display_name()),
+            old.rgb,
+            &self.style_config,
+        ) {
+            self.style_config.set_rule(
+                category,
+                TokenStyleRule {
+                    rgb: color,
+                    weight: old.weight,
+                },
+            );
+            self.apply_styles();
+        }
+    }
+
+    fn handle_weight_changed(&mut self, category: TokenCategory) {
+        if let Some(weight) = self.style_dialog.selected_weight(category) {
+            let old = self.style_config.rule(category);
+            self.style_config.set_rule(
+                category,
+                TokenStyleRule {
+                    rgb: old.rgb,
+                    weight,
+                },
+            );
+            self.apply_styles();
+        }
+    }
+
+    fn post_dispatch_sync(&mut self) {
+        invalidate_stale_search(&self.workspace, &mut self.tabs_ui, &mut self.bottom_panel);
+
+        let reveal_error = self.bottom_panel.take_error_reveal_request();
+        let active_console_doc = self.workspace.active_doc().map(|doc| doc.id);
         if reveal_error {
             show_bottom_panel(
-                &mut work_area,
-                &mut bottom_panel,
-                &mut bottom_dock,
-                &mut bottom_visible,
+                &mut self.work_area,
+                &mut self.bottom_panel,
+                &mut self.bottom_dock,
+                &mut self.bottom_visible,
             );
-            bottom_panel.show_info_mode();
-        } else if active_console_doc != console_doc_id {
+            self.bottom_panel.show_info_mode();
+        } else if active_console_doc != self.console_doc_id {
             if let Some(doc_id) = active_console_doc {
-                display_build_state(doc_id, &build_states, &mut bottom_panel);
+                display_build_state(doc_id, &self.build_states, &mut self.bottom_panel);
             } else {
-                bottom_panel.clear_console();
+                self.bottom_panel.clear_console();
             }
         }
-        console_doc_id = active_console_doc;
+        self.console_doc_id = active_console_doc;
 
-        // Apply the mode and viewport constraints without overwriting the preferred height.
-        let minimum = bottom_panel.min_height();
-        bottom_minimum.set(minimum);
-        if bottom_visible {
-            let height = clamp_bottom_height(bottom_height.get(), work_area.h(), minimum);
-            if height != bottom_panel.root.h() {
-                work_area.fixed(&bottom_panel.root, height);
-                work_area.layout();
-                work_area.redraw();
+        let minimum = self.bottom_panel.min_height();
+        self.bottom_minimum.set(minimum);
+        if self.bottom_visible {
+            let height =
+                clamp_bottom_height(self.bottom_dock.height.get(), self.work_area.h(), minimum);
+            if height != self.bottom_panel.root.h() {
+                self.work_area.fixed(&self.bottom_panel.root, height);
+                self.work_area.layout();
+                self.work_area.redraw();
             }
         }
 
-        titlebar.set_run_busy(running_doc_id.is_some());
-        let output_label = match active_console_doc.and_then(|id| build_states.get(&id)) {
+        self.titlebar.set_run_busy(self.running_doc_id.is_some());
+        let output_label = match active_console_doc.and_then(|id| self.build_states.get(&id)) {
             Some(BuildState::Running(_)) => "Вывод · запуск",
             Some(BuildState::Finished(output)) if output.success => "Вывод · готово",
             Some(_) => "Вывод · ошибка",
             None => "Вывод",
         };
-        if status_corner.console_btn.label() != output_label {
-            status_corner.console_btn.set_label(output_label);
+        if self.status_corner.console_btn.label() != output_label {
+            self.status_corner.console_btn.set_label(output_label);
         }
 
-        refresh_workspace_ui(
-            &workspace,
-            &tabs_ui,
-            &mut tabs,
-            &style_config,
-            sidebar_visible,
-            bottom_visible,
-            &mut wind,
-            &mut titlebar,
-            &mut status_row,
-            &mut status_bar,
-            &mut status_corner,
-            &mut sidebar,
-            &mut bottom_panel,
-            &mut last_symbol_state,
-        );
+        self.refresh_workspace_ui();
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn apply_styles_from_main(
-    cfg: &EditorStyleConfig,
-    wind: &mut Window,
-    titlebar: &mut CustomTitleBar,
-    menubar: &mut MenuBar,
-    tabs: &mut EditorTabsHost,
-    sidebar: &mut CodeSidebar,
-    bottom_panel: &mut BottomPanel,
-    status_row: &mut Flex,
-    status_bar: &mut Frame,
-    status_corner: &mut StatusCornerWidgets,
-    grip_color: &Rc<RefCell<(u8, u8, u8)>>,
-    live_cfg: &Rc<RefCell<EditorStyleConfig>>,
-    tabs_ui: &mut [EditorTab],
-    style_dialog: &mut StyleDialog,
-) {
-    let mut chrome = MainChromeWidgets {
-        wind,
-        titlebar,
-        menubar,
-        tabs,
-        sidebar,
-        bottom_panel,
-        status_row,
-        status_bar,
-        status_corner,
-        grip_color,
-        live_cfg,
-    };
-    apply_and_persist_styles(cfg, &mut chrome, tabs_ui, style_dialog);
+    fn refresh_workspace_ui(&mut self) {
+        self.tabs.bar.sync_from_workspace(&self.workspace);
+        let output_visible = self.bottom_visible && self.bottom_panel.is_info_mode();
+        self.titlebar
+            .set_layout_state(self.sidebar_visible, output_visible);
+
+        let chrome = self.style_config.chrome_palette();
+        let (r, g, b) = if output_visible {
+            chrome.neon_rgb
+        } else {
+            chrome.text_fg
+        };
+        self.status_corner
+            .console_btn
+            .set_label_color(fltk_rgb(r, g, b));
+        let (mr, mg, mb) = chrome.muted_fg;
+        self.status_corner
+            .language_label
+            .set_label_color(fltk_rgb(mr, mg, mb));
+
+        let Some(doc) = self.workspace.active_doc() else {
+            self.titlebar.set_document_dirty(false);
+            self.status_row.redraw();
+            return;
+        };
+        self.titlebar.set_document_dirty(doc.is_dirty);
+        self.wind.set_label(&doc.window_title());
+
+        let (line, column) = self
+            .tabs_ui
+            .iter()
+            .find(|tab| tab.doc_id == doc.id)
+            .map_or((1, 1), EditorTab::cursor_line_col);
+        let avail_status_w = if self.status_bar.w() > 120 {
+            self.status_bar.w()
+        } else {
+            (self.wind.w() - 280).max(240)
+        };
+        let max_path_chars = ((avail_status_w - 430).max(168) / 7) as usize;
+        self.status_bar
+            .set_label(&doc.status_bar_line(line, column, max_path_chars));
+        self.status_bar
+            .set_tooltip(&doc.status_bar_line(line, column, usize::MAX));
+
+        let lang =
+            SourceLanguage::from_path_and_text(doc.file_path.as_deref(), &doc.current_content);
+        self.status_corner
+            .language_label
+            .set_label(lang.status_label());
+        self.status_corner.language_label.set_tooltip(&format!(
+            "Размер шрифта: {} пт",
+            self.style_config.font_size
+        ));
+        self.status_row.redraw();
+
+        let symbol_state = (doc.id, doc.revision);
+        if self.sidebar_visible && self.last_symbol_state != Some(symbol_state) {
+            let (detected_lang, symbols) =
+                extract_symbols_for_document(doc.file_path.as_deref(), &doc.current_content);
+            self.sidebar
+                .update_symbols_for_language(detected_lang, symbols);
+            self.last_symbol_state = Some(symbol_state);
+        }
+        self.bottom_panel
+            .update_info(line, column, &doc.sorted_breakpoints());
+    }
 }
 
 fn apply_main_chrome_theme(cfg: &EditorStyleConfig, chrome_ui: &mut MainChromeWidgets<'_>) {
@@ -2195,9 +2271,10 @@ fn save_doc_with_ui(
             if let Some(doc) = workspace.get(doc_id) {
                 let suggested = doc
                     .file_path
-                    .as_ref()
-                    .and_then(|path| path.file_name())
-                    .map(|name| name.to_string_lossy().into_owned())
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .map(OsStr::to_string_lossy)
+                    .map(std::borrow::Cow::into_owned)
                     .unwrap_or_else(|| format!("untitled_{}.rs", doc.untitled_num.max(1)));
                 dialog.set_preset_file(&suggested);
             }
@@ -2215,7 +2292,7 @@ fn save_doc_with_ui(
     }
 
     workspace.save_doc_as(doc_id, &target_path)?;
-    if let Some(title) = workspace.get(doc_id).map(|doc| doc.tab_title())
+    if let Some(title) = workspace.get(doc_id).map(Document::tab_title)
         && let Some(tab) = tabs_ui.iter_mut().find(|tab| tab.doc_id == doc_id)
     {
         tab.update_tab_label(&title);
@@ -2309,8 +2386,7 @@ fn spawn_empty_tab(
     let doc_id = workspace.create_empty_doc();
     let title = workspace
         .get(doc_id)
-        .map(|doc| doc.tab_title())
-        .unwrap_or_else(|| "Без имени 1".to_string());
+        .map_or_else(|| "Без имени 1".to_string(), Document::tab_title);
     for existing in tabs_ui.iter_mut() {
         existing.container.hide();
     }
@@ -2323,79 +2399,6 @@ fn spawn_empty_tab(
     tabs_ui.push(tab);
     tabs.bar.sync_from_workspace(workspace);
     tabs.redraw();
-}
-
-#[allow(clippy::too_many_arguments)]
-fn refresh_workspace_ui(
-    workspace: &Workspace,
-    tabs_ui: &[EditorTab],
-    tabs: &mut EditorTabsHost,
-    style_cfg: &EditorStyleConfig,
-    sidebar_visible: bool,
-    bottom_visible: bool,
-    wind: &mut Window,
-    titlebar: &mut CustomTitleBar,
-    status_row: &mut Flex,
-    status_bar: &mut Frame,
-    status_corner: &mut StatusCornerWidgets,
-    sidebar: &mut CodeSidebar,
-    bottom_panel: &mut BottomPanel,
-    last_symbol_state: &mut Option<(usize, u64)>,
-) {
-    tabs.bar.sync_from_workspace(workspace);
-    let output_visible = bottom_visible && bottom_panel.is_info_mode();
-    titlebar.set_layout_state(sidebar_visible, output_visible);
-
-    let chrome = style_cfg.chrome_palette();
-    let (r, g, b) = if output_visible {
-        chrome.neon_rgb
-    } else {
-        chrome.text_fg
-    };
-    status_corner.console_btn.set_label_color(fltk_rgb(r, g, b));
-    let (r, g, b) = chrome.muted_fg;
-    status_corner
-        .language_label
-        .set_label_color(fltk_rgb(r, g, b));
-
-    let Some(doc) = workspace.active_doc() else {
-        titlebar.set_document_dirty(false);
-        status_row.redraw();
-        return;
-    };
-    titlebar.set_document_dirty(doc.is_dirty);
-    let title = doc.window_title();
-    wind.set_label(&title);
-
-    let (line, column) = tabs_ui
-        .iter()
-        .find(|tab| tab.doc_id == doc.id)
-        .map(EditorTab::cursor_line_col)
-        .unwrap_or((1, 1));
-    let avail_status_w = if status_bar.w() > 120 {
-        status_bar.w()
-    } else {
-        (wind.w() - 280).max(240)
-    };
-    let max_path_chars = ((avail_status_w - 430).max(168) / 7) as usize;
-    status_bar.set_label(&doc.status_bar_line(line, column, max_path_chars));
-    status_bar.set_tooltip(&doc.status_bar_line(line, column, usize::MAX));
-
-    let lang = SourceLanguage::from_path_and_text(doc.file_path.as_deref(), &doc.current_content);
-    status_corner.language_label.set_label(lang.status_label());
-    status_corner
-        .language_label
-        .set_tooltip(&format!("Размер шрифта: {} пт", style_cfg.font_size));
-    status_row.redraw();
-
-    let symbol_state = (doc.id, doc.revision);
-    if sidebar_visible && *last_symbol_state != Some(symbol_state) {
-        let (detected_lang, symbols) =
-            extract_symbols_for_document(doc.file_path.as_deref(), &doc.current_content);
-        sidebar.update_symbols_for_language(detected_lang, symbols);
-        *last_symbol_state = Some(symbol_state);
-    }
-    bottom_panel.update_info(line, column, &doc.sorted_breakpoints());
 }
 
 fn set_sidebar_visible(
