@@ -653,17 +653,26 @@ mod tests {
 
         state.reveal_active(200);
         assert_eq!(state.scroll_x, 172);
-        assert_eq!(hit_test_tab_bar(0, 0, 200, 34, 58, 17), HoverTarget::Tab(2));
+        assert_eq!(
+            hit_test_tab_bar(0, 0, 300, 34, &state, 58, 17),
+            HoverTarget::Tab(2)
+        );
 
         state.clamp_scroll(300);
         assert_eq!(state.scroll_x, 72);
-        assert_eq!(hit_test_tab_bar(0, 0, 300, 34, 58, 17), HoverTarget::Tab(1));
+        assert_eq!(
+            hit_test_tab_bar(0, 0, 300, 34, &state, 58, 17),
+            HoverTarget::Tab(1)
+        );
 
         state.items.pop();
         state.tab_widths.pop();
         state.total_w -= 110;
         state.clamp_scroll(300);
         assert_eq!(state.scroll_x, 0);
-        assert_eq!(hit_test_tab_bar(0, 0, 300, 34, 58, 17), HoverTarget::Tab(0));
+        assert_eq!(
+            hit_test_tab_bar(0, 0, 300, 34, &state, 58, 17),
+            HoverTarget::Tab(0)
+        );
     }
 }
