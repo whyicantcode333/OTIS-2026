@@ -1,0 +1,11 @@
+PROJECT_NAME           = "OTIS Task 03 - PID controller"
+OUTPUT_DIRECTORY       = doc
+INPUT                  = src
+RECURSIVE              = YES
+GENERATE_HTML          = YES
+HTML_OUTPUT            = html
+GENERATE_LATEX         = NO
+EXTRACT_ALL            = YES
+QUIET                  = NO
+WARN_IF_UNDOCUMENTED   = NO
+FULL_PATH_NAMES        = NO
