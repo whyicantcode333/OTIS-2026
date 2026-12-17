@@ -67,6 +67,8 @@ ideeditor/
         └── editor_tab.rs       # Виджет вкладки редактора, TextBuffer и панель номеров строк
 ```
 
+Исходный код IDEEditor размещён в отдельном репозитории: https://github.com/whyicantcode333/ideeditor
+
 ---
 
 ## 4. Описание ключевых проектных решений

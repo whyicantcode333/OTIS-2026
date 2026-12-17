@@ -89,6 +89,8 @@ ideeditor/
     └── ui_verification.rs       # Интерфейсные тесты синхронизации буферов и таблиц стилей FLTK
 ```
 
+Исходный код IDEEditor размещён в отдельном репозитории: https://github.com/whyicantcode333/ideeditor
+
 ---
 
 ## 4. Описание ключевых проектных решений
