@@ -1,0 +1,27 @@
+name: Publish Task 03 documentation
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "trunk/ii03006/task_03/doc/html/**"
+      - "trunk/ii03006/task_03/.github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: trunk/ii03006/task_03/doc/html
+      - uses: actions/deploy-pages@v4
